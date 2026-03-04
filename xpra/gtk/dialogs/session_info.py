@@ -1381,6 +1381,7 @@ class SessionInfo(Gtk.Window):
             self.opengl_label,
         )
 
+        # grid 3:
         self.encoder_info_box = Gtk.VBox(spacing=4)
         add_style_class(self.encoder_info_box, "xpra-card", "session-info-encoders")
         self.encoder_info_box.add(heading_label(_("Window Encoders and Renderers")))

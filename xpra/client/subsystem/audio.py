@@ -27,7 +27,7 @@ from xpra.net.packet_values import check_value
 from xpra.net.compression import Compressed
 from xpra.common import noop, SizedBuffer, may_notify_client
 from xpra.constants import NotificationID
-from xpra.os_util import get_machine_id, get_user_uuid, WIN32, OSX, POSIX
+from xpra.os_util import get_machine_id, get_user_uuid, gi_import, WIN32, OSX, POSIX
 from xpra.util.objects import typedict
 from xpra.util.str_fn import csv, bytestostr
 from xpra.util.env import envint
@@ -37,6 +37,8 @@ from xpra.util.thread import start_thread
 
 avsynclog = Logger("av-sync")
 log = Logger("client", "audio")
+
+GLib = gi_import("GLib")
 
 QUERY_SLEEP = envint("XPRA_AUDIO_QUERY_SLEEP", 0)
 
@@ -51,6 +53,10 @@ def _is_recoverable_audio_error(error_str: str) -> bool:
 AV_SYNC_DELTA = envint("XPRA_AV_SYNC_DELTA")
 DELTA_THRESHOLD = envint("XPRA_AV_SYNC_DELTA_THRESHOLD", 40)
 DEFAULT_AV_SYNC_DELAY = envint("XPRA_DEFAULT_AV_SYNC_DELAY", 150)
+# estimated constant latency of the local audio output pipeline (Opus decode + PulseAudio):
+AUDIO_PIPELINE_LATENCY_MS = 25
+# estimated constant latency of the local audio output pipeline (Opus decode + PulseAudio):
+AUDIO_PIPELINE_LATENCY_MS = 25
 
 
 def init_audio_tagging(icon: str) -> None:
@@ -99,7 +105,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
     Utility mixin for clients that handle audio
     """
     __slots__ = (
-        "_remote_machine_id", "audio_echo_timeout_start", "audio_keepalive_check_timer", "audio_sink",
+        "_av_sync_timer", "_remote_machine_id", "audio_echo_timeout_start", "audio_keepalive_check_timer", "audio_sink",
         "audio_keepalive_stale_warning", "audio_keepalive_timer", "audio_remote_keepalive", "av_sync",
         "av_sync_delta", "datagram", "device_restart_delay", "device_restart_timer", "in_bytecount", "latest_audio_timestamp", "latest_echoed_audio_timestamp",
         "latest_sent_audio_timestamp", "microphone_allowed", "microphone_codecs", "microphone_device",
@@ -153,6 +159,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         self.init_audio_keepalive_state()
         self.queue_used_sent: int = 0
         self.wants_capabilities = False            # flag indicating that the server wants 'audio-capabilities'
+        self._av_sync_timer: int = 0
         # duplicated from ServerInfo mixin:
         self._remote_machine_id = ""
 
@@ -552,6 +559,9 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
             and toggle the flag so that we ignore further packets
             and emit the `new-sequence` client signal
         """
+        if self._av_sync_timer:
+            GLib.source_remove(self._av_sync_timer)
+            self._av_sync_timer = 0
         ss = self.sink
         log("stop_receiving_audio(%s) audio sink=%s", tell_server, ss)
         self.pending_audio.stop()
@@ -583,7 +593,32 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
             self.device_restart_delay = 0
             self.on_sink_ready()
             self.on_sink_ready = noop
+            if self._av_sync_timer == 0:
+                self._av_sync_timer = GLib.timeout_add(200, self._update_av_sync_target)
         self.emit("speaker-changed")
+
+    def _update_av_sync_target(self) -> bool:
+        ss = self.sink
+        if not ss:
+            self._av_sync_timer = 0
+            return False
+        mean_ms, stddev_ms = self.get_video_decode_stats()
+        if mean_ms == 0:
+            return True
+        # RTT gate: fall back to static buffer on high-latency connections
+        rtt_ms = 0.0
+        if hasattr(self, "server_ping_latency") and self.server_ping_latency:
+            rtt_ms = self.server_ping_latency[-1][1] * 1000.0
+        if rtt_ms > 50:
+            avsynclog("av-sync: RTT %.1fms > 50ms, keeping static buffer", rtt_ms)
+            return True
+        jitter_floor = max(stddev_ms + 20, 20)
+        target = max(mean_ms - AUDIO_PIPELINE_LATENCY_MS, jitter_floor)
+        target = max(20, min(500, int(target)))
+        avsynclog("av-sync target: mean=%.1fms, stddev=%.1fms, rtt=%.1fms, target=%ims",
+                  mean_ms, stddev_ms, rtt_ms, target)
+        ss.set_av_sync_target(target)
+        return True
 
     def sink_bitrate_changed(self, sink, bitrate: int) -> None:
         if sink != self.sink:

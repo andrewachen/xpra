@@ -6,6 +6,7 @@
 # later version. See the file COPYING for details.
 
 from collections import deque
+from math import sqrt
 from time import monotonic
 from typing import Any
 
@@ -44,11 +45,13 @@ class WindowDraw(StubClientSubsystem):
     # which is the subsystem registered as `window`: declaring the prefix here
     # too keeps each mixin usable (and testable) on its own
     PREFIX = "window"
-    SLOT_NAMES = ("_draw_counter", "pixel_counter", "frame_assemblers", "fragment_timer")
+    SLOT_NAMES = ("_draw_counter", "pixel_counter", "video_decode_times", "frame_assemblers", "fragment_timer")
 
     def __init__(self):
         self._draw_counter: int = 0
         self.pixel_counter: deque = deque(maxlen=1000)
+        # ms decode times of the last 100 frames, used by the audio AV-sync controller:
+        self.video_decode_times: deque[float] = deque(maxlen=100)
         # one for each window receiving `window-draw-fragment` packets:
         self.frame_assemblers: dict[int, FrameAssembler] = {}
         self.fragment_timer: int = 0
@@ -197,6 +200,15 @@ class WindowDraw(StubClientSubsystem):
         log("sending ack: %s", args)
         self.send_now(*args)
 
+    def get_video_decode_stats(self) -> tuple[float, float]:
+        """ mean and stddev of the recent decode times in ms (used by the audio AV-sync) """
+        samples = tuple(self.video_decode_times)
+        if len(samples) < 20:
+            return 0.0, 0.0
+        mean = sum(samples) / len(samples)
+        variance = sum((s - mean) ** 2 for s in samples) / len(samples)
+        return mean, sqrt(variance)
+
     def _do_draw(self, request: DrawRequest) -> None:
         """ this runs from the decode thread (see `xpra/client/subsystem/decode.py`) """
         wid, x, y, width, height, coding, data, packet_sequence, rowstride, draw_options = request
@@ -227,6 +239,7 @@ class WindowDraw(StubClientSubsystem):
                 end = monotonic()
                 decode_time = max(1, round((end - start) * 1_000_000))
                 self.pixel_counter.append((start, end, width * height))
+                self.video_decode_times.append(decode_time / 1000.0)  # µs → ms
                 dms = "%sms" % (int(decode_time / 100) / 10.0)
                 paintlog("record_decode_time(%s, %s) wid=%#x, %s: %sx%s, %s",
                          success, message, wid, coding, width, height, dms)

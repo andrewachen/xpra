@@ -44,6 +44,19 @@ from xpra.log import Logger
 
 GLib = gi_import("GLib")
 
+_tempo_error = ""
+_tempo_backend = "none"
+# importing tempo registers the "tempo" BaseTransform element with GStreamer:
+try:
+    from xpra.audio.tempo import tempo_available, get_load_error, get_backend_name
+    _tempo_available = tempo_available()
+    _tempo_backend = get_backend_name()
+    if not _tempo_available:
+        _tempo_error = get_load_error()
+except Exception as e:
+    _tempo_available = False
+    _tempo_error = str(e)
+
 log = Logger("audio")
 gstlog = Logger("gstreamer")
 
@@ -84,6 +97,53 @@ AV_SYNC_GAIN = 0.3
 AV_SYNC_MAX_STEP_MS = 30
 AV_SYNC_HEADROOM_MS = 30
 
+# NetEQ-inspired tempo control via libsonic or SoundTouch (ctypes).
+# Applied via BaseTransform element — pass-through at tempo=1.0
+# (near-zero cost on LAN), only invokes the library when stretching.
+TEMPO_NORMAL = 1.0
+TEMPO_PREEMPTIVE_EXPAND = 0.975
+TEMPO_ACCELERATE = 1.025
+TEMPO_FAST_ACCELERATE = 1.05
+TEMPO_COOLDOWN_TICKS = 5  # minimum ticks between changes (5 × 200ms = 1 second)
+# Opus default frame duration. Buffer levels quantize in steps of this size,
+# so the "normal" zone must be wider than this to avoid oscillation:
+OPUS_FRAME_MS = 20
+# sonic needs 2 * (48000/65) = 1476 samples ≈ 30ms. Use 2 frames for safety:
+TEMPO_MIN_TARGET_MS = 2 * OPUS_FRAME_MS
+
+
+def compute_tempo(level_ms: int, target_ms: int,
+                  current_tempo: float, ticks_at_tempo: int) -> float:
+    """
+    Decide playback tempo based on current queue level vs target.
+
+    NetEQ-inspired discrete states — slows down to prevent underrun,
+    speeds up to drain excess buffer without dropping audio.
+    """
+    if target_ms < TEMPO_MIN_TARGET_MS:
+        return TEMPO_NORMAL
+    # NetEQ-inspired thresholds (fraction of target buffer):
+    lower_limit = target_ms * 3 // 4
+    # normal zone must be wider than buffer granularity (OPUS_FRAME_MS)
+    # to avoid reacting to normal packet arrival oscillation:
+    higher_limit = max(target_ms, lower_limit + 2 * OPUS_FRAME_MS)
+    # severely overfull — drain aggressively:
+    fast_limit = higher_limit * 4
+    if level_ms <= lower_limit:
+        desired = TEMPO_PREEMPTIVE_EXPAND
+    elif level_ms > fast_limit:
+        desired = TEMPO_FAST_ACCELERATE
+    elif level_ms > higher_limit:
+        desired = TEMPO_ACCELERATE
+    else:
+        desired = TEMPO_NORMAL
+    # override cooldown for emergency: never accelerate while buffer is empty
+    if level_ms == 0 and current_tempo > TEMPO_NORMAL:
+        return TEMPO_PREEMPTIVE_EXPAND
+    if desired != current_tempo and ticks_at_tempo < TEMPO_COOLDOWN_TICKS:
+        return current_tempo
+    return desired
+
 
 def uncompress_data(data: bytes, metadata: dict) -> SizedBuffer:
     if not data or not metadata:
@@ -98,7 +158,8 @@ def uncompress_data(data: bytes, metadata: dict) -> SizedBuffer:
     return v
 
 
-def get_sink_pipeline_elements(codec: str, decoder: str, parser: str, codec_options: dict, sink_str: str) -> list[str]:
+def get_sink_pipeline_elements(codec: str, decoder: str, parser: str, codec_options: dict, sink_str: str,
+                               tempo: bool = False) -> list[str]:
     """Build the list of GStreamer elements for the playback pipeline."""
     appsrc_attributes = get_default_appsrc_attributes()
     rtp = codec in RTP_SINK_CAPS
@@ -129,6 +190,17 @@ def get_sink_pipeline_elements(codec: str, decoder: str, parser: str, codec_opti
             "max-size-time": QUEUE_TIME,
             "leaky": QUEUE_LEAK,
         }))
+    if tempo:
+        # in-place time-stretching element (libsonic/SoundTouch) — see tempo.py.
+        # converts to S16LE on the way in and back so the transform sees a
+        # format the backends can process:
+        pipeline_els.append("audioconvert")
+        pipeline_els.append(plugin_str("capsfilter", {
+            "caps": "audio/x-raw,format=S16LE",
+        }))
+        pipeline_els.append(get_element_str("tempo", {"name": "tempo"}))
+        pipeline_els.append("audioconvert")
+        gstlog("tempo element enabled (BaseTransform, %s)", _tempo_backend)
     pipeline_els.append(get_element_str("volume", {"name": "volume", "volume": 0}))
     if CLOCK_SYNC:
         if not has_plugins("clocksync"):
@@ -230,7 +302,8 @@ class AudioSink(AudioPipeline):
         if sink_type != "autoaudiosink":
             sink_attributes.update(NON_AUTO_SINK_ATTRIBUTES)
         sink_str = plugin_str(sink_type, sink_attributes)
-        pipeline_els = get_sink_pipeline_elements(codec, decoder, parser, codec_options, sink_str)
+        pipeline_els = get_sink_pipeline_elements(codec, decoder, parser, codec_options, sink_str,
+                                                  tempo=_tempo_available)
         if not self.setup_pipeline_and_bus(pipeline_els):
             return
         self.jitterbuffer = self.pipeline.get_by_name("jitterbuffer")
@@ -238,6 +311,7 @@ class AudioSink(AudioPipeline):
         self.src = self.pipeline.get_by_name("src")
         self.sink = self.pipeline.get_by_name("sink")
         self.queue = self.pipeline.get_by_name("queue")
+        self.tempo_element = self.pipeline.get_by_name("tempo")
         rtp_caps_str = RTP_SINK_CAPS.get(codec)
         if rtp_caps_str and self.src:
             Gst = gi_import("Gst")
@@ -260,6 +334,7 @@ class AudioSink(AudioPipeline):
             self.device_monitor = None
             dm.stop()
         super().cleanup()
+        self.tempo_element = None
         self.cancel_volume_timer()
         self.cancel_av_sync_timer()
         self.sink_type = ""

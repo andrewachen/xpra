@@ -886,10 +886,11 @@ class WindowSource(WindowIconSource):
         if has_alpha and "frame-has-alpha" in window.get_internal_property_names():
             has_alpha = bool(window.get_property("frame-has-alpha"))
         if has_alpha and BROWSER_ALPHA_FIX and not self.is_OR:
-            # remove alpha from 'NORMAL' browser windows
+            # remove alpha from 'NORMAL' browser- or text-classified windows
             # of a size greater than 200x200:
             ww, wh = self.window_dimensions
-            if "browser" in self.content_types and "NORMAL" in self.window_type and ww >= 200 and wh >= 200:
+            ok_type = "browser" in self.content_types or "text" in self.content_types
+            if ok_type and "NORMAL" in self.window_type and ww >= 200 and wh >= 200:
                 has_alpha = False
         self.has_alpha = has_alpha
 

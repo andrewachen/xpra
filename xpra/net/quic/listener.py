@@ -181,11 +181,105 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
                                   transmit=self.transmit)
 
 
+class TicketGenerationGate:
+    """
+    Session ticket admission gate keyed by certificate generation.
+
+    A server-side TLS handshake mints its session ticket when the client's
+    FINISHED arrives, which can be long after the handshake started. If a
+    reload swaps the certificate in between, apply_quic_certificate() clears
+    the store — but that late mint would still land in it, and the ticket's
+    resumption secret was derived under the pre-reload certificate: a client
+    holding it could resume without ever seeing the renewed certificate.
+
+    So every connection is tagged, when it is created, with the generation
+    that was current then, and only mints from the current generation are
+    admitted. Everything runs on the listener's asyncio loop (handshake
+    processing and the reload swap alike), so the generation needs no lock.
+    """
+
+    def __init__(self, store: SessionTicketStore) -> None:
+        self.store = store
+        self.generation = 0
+
+    def clear(self) -> None:
+        """Called by apply_quic_certificate when new material is applied."""
+        self.generation += 1
+        self.store.clear()
+
+    def admit(self, ticket, generation: int) -> None:
+        if generation == self.generation:
+            self.store.add(ticket)
+
+    def pop(self, label: bytes):
+        return self.store.pop(label)
+
+
+def swap_certificate_material(configuration: QuicConfiguration,
+                              certificate, certificate_chain, private_key,
+                              ticket_store) -> None:
+    """
+    Assign a validated certificate/key to a live QuicConfiguration and empty
+    the ticket store. Must run on the listener's asyncio loop: connection
+    initialization reads the same attributes on that loop, so the swap is
+    atomic with respect to handshake processing and ticket minting.
+    """
+    configuration.certificate = certificate
+    configuration.certificate_chain = certificate_chain
+    configuration.private_key = private_key
+    if ticket_store:
+        ticket_store.clear()
+
+
+def refresh_quic_certificate(configuration: QuicConfiguration,
+                             ticket_store, cert: str, key: str) -> None:
+    """
+    Re-read the certificate and key from disk and swap them into a live
+    QuicConfiguration if the disk material no longer matches what the
+    listener was started with.
+
+    Called when a listener finishes starting, before it promotes itself into
+    the server's registry: it may have been loading the old files while a
+    reload-ssl ran, or the files may have been renewed out-of-band, and the
+    fresh endpoint must not serve stale material. Runs on the listener loop
+    before it yields, so no handshake can have started yet and the swap (or
+    the untouched startup material, when the files are unreadable) is in
+    place before any client handshake completes.
+    """
+    try:
+        certificate, certificate_chain, private_key = validate_certificate_files(cert, key)
+    except ValueError as e:
+        # the files are unreadable or mismatched now; keep serving the
+        # material that was validated at startup and let reload-ssl report it
+        log.warn("Warning: cannot re-check the QUIC certificate before serving:")
+        log.warn(" %s", e)
+        return
+    if configuration.certificate == certificate \
+            and list(configuration.certificate_chain or []) == list(certificate_chain or []):
+        return
+    swap_certificate_material(configuration, certificate, certificate_chain,
+                              private_key, ticket_store)
+    log.info("QUIC listener started with stale certificate material,"
+             " applied the current certificate from %r", cert)
+
+
 async def do_listen(sock, xpra_server, cert: str, key: str | None, retry: bool):
     log(f"do_listen({sock}, {xpra_server}, {cert}, {key}, {retry})")
 
-    def create_protocol(*args, **kwargs):
-        return HttpServerProtocol(*args, xpra_server=xpra_server, **kwargs)
+    ticket_gate: TicketGenerationGate | None = None
+
+    def create_protocol(connection, *args, **kwargs):
+        protocol = HttpServerProtocol(connection, *args, xpra_server=xpra_server, **kwargs)
+        # tag the tickets this connection will mint with the certificate
+        # generation it started under, so a handshake that began before a
+        # reload cannot mint a usable ticket after the store was cleared
+        # (aioquic has no public per-connection hook; the attribute is
+        # stable in the pinned 1.9.x line):
+        if ticket_gate is not None:
+            generation = ticket_gate.generation
+            connection._session_ticket_handler = \
+                lambda ticket: ticket_gate.admit(ticket, generation)
+        return protocol
 
     configuration = QuicConfiguration(
         alpn_protocols=H3_ALPN,
@@ -204,20 +298,27 @@ async def do_listen(sock, xpra_server, cert: str, key: str | None, retry: bool):
     try:
         log(f"quic {configuration=}")
         session_ticket_store = SessionTicketStore()
+        ticket_gate = TicketGenerationGate(session_ticket_store)
+
+        def drop_untracked_ticket(ticket) -> None:
+            # fail-closed: if a connection ever mints a ticket without having
+            # been tagged with a generation, dropping is safer than storing a
+            # ticket whose generation we cannot vouch for
+            log.warn("Warning: dropping session ticket from an untagged connection")
 
         def create_server() -> QuicServer:
             return QuicServer(
                 configuration=configuration,
                 create_protocol=create_protocol,
-                session_ticket_fetcher=session_ticket_store.pop,
-                session_ticket_handler=session_ticket_store.add,
+                session_ticket_fetcher=ticket_gate.pop,
+                session_ticket_handler=drop_untracked_ticket,
                 retry=retry,
             )
 
         loop = asyncio.get_event_loop()
         r = await loop.create_datagram_endpoint(create_server, sock=sock)
         log(f"create_datagram_endpoint({create_server}, {sock})={r}")
-        return r, configuration, session_ticket_store
+        return r, configuration, ticket_gate
     except Exception:
         log.error(f"Error: listening on {sock}", exc_info=True)
         raise
@@ -277,11 +378,8 @@ def apply_quic_certificate(configuration: QuicConfiguration,
     done = Event()
 
     def swap() -> None:
-        configuration.certificate = certificate
-        configuration.certificate_chain = certificate_chain
-        configuration.private_key = private_key
-        if ticket_store:
-            ticket_store.clear()
+        swap_certificate_material(configuration, certificate, certificate_chain,
+                                  private_key, ticket_store)
         done.set()
 
     try:
@@ -318,11 +416,15 @@ def listen_quic(sock, xpra_server, socket_options: dict) -> Callable[[], None]:
     configuration: QuicConfiguration | None = None
     ticket_store = None
     registered = False
+    pending_entry = None
     closing = False
 
     def close_endpoint() -> None:
-        nonlocal endpoint, configuration, registered, closing
+        nonlocal endpoint, configuration, registered, closing, pending_entry
         closing = True
+        if pending_entry is not None:
+            xpra_server.remove_pending_quic_configuration(pending_entry)
+            pending_entry = None
         if registered and configuration:
             xpra_server.remove_quic_configuration(configuration)
             registered = False
@@ -338,15 +440,34 @@ def listen_quic(sock, xpra_server, socket_options: dict) -> Callable[[], None]:
             transport.close()
 
     async def start_listener() -> None:
-        nonlocal endpoint, configuration, ticket_store, registered
-        r = await do_listen(sock, xpra_server, cert, key, retry)
+        nonlocal endpoint, configuration, ticket_store, registered, pending_entry
+        # make the starting listener visible to reload-ssl before the endpoint
+        # exists: the registry must account for listeners that are starting,
+        # and the listener below must never promote stale material
+        pending_entry = xpra_server.add_pending_quic_configuration(cert, key)
+        try:
+            r = await do_listen(sock, xpra_server, cert, key, retry)
+        except Exception:
+            xpra_server.remove_pending_quic_configuration(pending_entry)
+            pending_entry = None
+            raise
         if r is None:
+            xpra_server.remove_pending_quic_configuration(pending_entry)
+            pending_entry = None
             return
         endpoint, configuration, ticket_store = r
         if closing:
             # cleanup already ran: close the fresh endpoint, never register
             close_endpoint()
             return
+        # the endpoint is live and we are still on the listener loop without
+        # having yielded: no handshake can have started, so re-checking the
+        # disk material here (hot-swapping it if it drifted while we were
+        # starting) means no client ever completes a handshake under stale
+        # material, however reload-ssl overlapped this startup
+        refresh_quic_certificate(configuration, ticket_store, cert, key)
+        xpra_server.remove_pending_quic_configuration(pending_entry)
+        pending_entry = None
         xpra_server.add_quic_configuration(cert, key, configuration, ticket_store, t.loop)
         registered = True
 

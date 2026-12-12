@@ -131,8 +131,10 @@ class NetworkServer(StubSubsystem):
         self.touch_timer: int = 0
         # live QUIC listener certificates, for the reload-ssl control command:
         # (cert_path, key_path, QuicConfiguration, SessionTicketStore, loop)
-        # QuicConfiguration/SessionTicketStore are only available when aioquic
-        # is installed, hence Any; the registry never imports aioquic.
+        # where the last three are None for a listener that is still starting
+        # (add_pending_quic_configuration); QuicConfiguration and
+        # SessionTicketStore are only available when aioquic is installed,
+        # hence Any; the registry never imports aioquic.
         self.quic_certificates: list[tuple[str, str, Any, Any, Any]] = []
         self.quic_certificates_lock = threading.Lock()
         # serializes whole reload-ssl commands against each other, so two
@@ -296,6 +298,27 @@ class NetworkServer(StubSubsystem):
                 if entry[2] is not configuration
             ]
 
+    def add_pending_quic_configuration(self, cert: str, key: str):
+        """
+        Register a listener that is still starting (`do_listen` in flight, no
+        QuicConfiguration yet), so the registry accounts for it. Returns the
+        registry entry, which the listener later removes or promotes; the
+        listener re-checks the disk certificate material itself before it
+        serves, so the reload command never has to touch pending entries.
+        """
+        entry = (cert, key, None, None, None)
+        netlog("add_pending_quic_configuration(%s, %s)", cert, key)
+        with self.quic_certificates_lock:
+            self.quic_certificates.append(entry)
+        return entry
+
+    def remove_pending_quic_configuration(self, entry) -> None:
+        netlog("remove_pending_quic_configuration(%s)", entry)
+        with self.quic_certificates_lock:
+            self.quic_certificates = [
+                e for e in self.quic_certificates if e is not entry
+            ]
+
     def control_command_reload_ssl(self) -> str:
         netlog("control_command_reload_ssl()")
         # hold for the whole validate+apply so concurrent commands cannot
@@ -306,9 +329,17 @@ class NetworkServer(StubSubsystem):
     def do_control_command_reload_ssl(self) -> str:
         with self.quic_certificates_lock:
             snapshot = list(self.quic_certificates)
-        if not snapshot:
-            return ("no QUIC listeners with a cached SSL certificate"
-                    " (TCP sockets re-read the certificate for each connection)")
+        live = [entry for entry in snapshot if entry[2] is not None]
+        still_starting = len(snapshot) - len(live)
+        if not live:
+            msg = ("no QUIC listeners with a cached SSL certificate"
+                   " (TCP sockets re-read the certificate for each connection)")
+            if still_starting:
+                # listeners that are still starting re-check the disk
+                # certificate material themselves before they serve
+                msg += ("; %d listener(s) still starting will re-check"
+                        " the certificate before serving" % still_starting)
+            return msg
         from xpra.net.control.common import ControlError
         from xpra.net.quic.listener import (
             apply_quic_certificate,
@@ -318,9 +349,9 @@ class NetworkServer(StubSubsystem):
         results = []
         errors = []
         processed: list[Any] = []
-        # configuration objects already applied, kept alive and compared by
-        # identity: id()-keying is unsafe because an object freed between
-        # passes can have its id() reused by an unrelated new object
+        # registry entries already applied, kept alive and compared by
+        # identity (`is` on references we hold — no id()-reuse hazard), and
+        # covering pending-then-promoted registrations too
         # A listener can finish starting up while this command runs; re-check
         # for late registrations so no listener keeps serving a pre-reload
         # certificate. Bounded: registrations during a reload are rare.
@@ -333,16 +364,17 @@ class NetworkServer(StubSubsystem):
             with self.quic_certificates_lock:
                 snapshot = list(self.quic_certificates)
             pending = [entry for entry in snapshot
-                       if all(entry[2] is not proc for proc in processed)]
+                       if entry[2] is not None
+                       and all(entry is not proc for proc in processed)]
             if not pending:
                 break
             # validate every pending entry before applying to any of them:
             validated = []
-            for cert, key, configuration, ticket_store, loop in pending:
+            for entry in pending:
+                cert, key, configuration, ticket_store, loop = entry
                 try:
                     validated.append(
-                        (validate_certificate_files(cert, key),
-                         configuration, ticket_store, loop, cert))
+                        (entry, validate_certificate_files(cert, key)))
                 except ValueError as e:
                     errors.append(str(e))
             if errors:
@@ -350,7 +382,8 @@ class NetworkServer(StubSubsystem):
                 # this pass, but an earlier pass may have reloaded entries —
                 # report both via the combined message after the loop
                 break
-            for (certificate, chain, private_key), configuration, ticket_store, loop, cert in validated:
+            for entry, (certificate, chain, private_key) in validated:
+                cert, configuration, ticket_store, loop = entry[0], entry[2], entry[3], entry[4]
                 try:
                     results.append(apply_quic_certificate(
                         configuration, certificate, chain, private_key,
@@ -358,7 +391,7 @@ class NetworkServer(StubSubsystem):
                 except ValueError as e:
                     errors.append(str(e))
                 else:
-                    processed.append(configuration)
+                    processed.append(entry)
         if errors:
             # apply-phase failures (dead or wedged listener loop); say which
             # entries did reload so the operator is not left guessing:
@@ -367,11 +400,14 @@ class NetworkServer(StubSubsystem):
                 + "failed: " + "; ".join(errors))
         with self.quic_certificates_lock:
             leftover = [entry for entry in self.quic_certificates
-                        if all(entry[2] is not proc for proc in processed)]
+                        if entry[2] is not None
+                        and all(entry is not proc for proc in processed)]
         if leftover:
             # a listener registered during the reload after the last pass
             # snapshot: never claim success while an entry still serves the
-            # pre-reload certificate
+            # pre-reload certificate. (Listeners that were still starting do
+            # not count as leftover: nothing is serving yet, and they re-check
+            # the disk material before their first handshake.)
             raise ControlError(
                 "%d listener(s) registered during the reload were not reloaded;"
                 " run reload-ssl again" % len(leftover))

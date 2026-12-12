@@ -20,6 +20,20 @@ except ImportError:
     HAVE_AIOQUIC = False
 
 
+def make_session_ticket(label: bytes):
+    from aioquic.tls import CipherSuite, SessionTicket
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return SessionTicket(
+        age_add=0,
+        cipher_suite=CipherSuite.AES_128_GCM_SHA256,
+        not_valid_before=now,
+        not_valid_after=now + datetime.timedelta(days=1),
+        resumption_secret=b"x" * 48,
+        server_name="localhost",
+        ticket=label,
+    )
+
+
 def generate_pair(directory: str, name: str, curve) -> tuple[str, str]:
     """Generate a throwaway self-signed EC certificate and key pair on disk."""
     from cryptography import x509
@@ -103,8 +117,11 @@ class TestApplyQuicCertificate(unittest.TestCase):
     def test_live_swap_clears_tickets(self):
         from cryptography.hazmat.primitives.asymmetric import ec
         from aioquic.quic.configuration import QuicConfiguration
-        from aioquic.tls import CipherSuite, SessionTicket
-        from xpra.net.quic.listener import apply_quic_certificate, validate_certificate_files
+        from xpra.net.quic.listener import (
+            TicketGenerationGate,
+            apply_quic_certificate,
+            validate_certificate_files,
+        )
         from xpra.net.quic.session_ticket_store import SessionTicketStore
 
         cert1_path, key1_path = generate_pair(self.tmpdir, "old-p256", ec.SECP256R1)
@@ -114,18 +131,10 @@ class TestApplyQuicCertificate(unittest.TestCase):
         configuration.load_cert_chain(cert1_path, key1_path)
         old_certificate = configuration.certificate
 
-        ticket_store = SessionTicketStore()
-        now = datetime.datetime.now(datetime.timezone.utc)
-        ticket_store.add(SessionTicket(
-            age_add=0,
-            cipher_suite=CipherSuite.AES_128_GCM_SHA256,
-            not_valid_before=now,
-            not_valid_after=now + datetime.timedelta(days=1),
-            resumption_secret=b"x" * 48,
-            server_name="localhost",
-            ticket=b"old-ticket",
-        ))
-        assert ticket_store.tickets
+        ticket_store = TicketGenerationGate(SessionTicketStore())
+        ticket_store.store.add(make_session_ticket(b"old-ticket"))
+        assert ticket_store.store.tickets
+        generation_before_swap = ticket_store.generation
 
         certificate, certificate_chain, private_key = validate_certificate_files(cert2_path, key2_path)
 
@@ -140,6 +149,7 @@ class TestApplyQuicCertificate(unittest.TestCase):
         finally:
             loop.call_soon_threadsafe(loop.stop)
             thread.join()
+            loop.close()
 
         assert "reloaded" in message
         assert "notAfter" in message
@@ -149,7 +159,99 @@ class TestApplyQuicCertificate(unittest.TestCase):
         assert configuration.private_key is private_key
         # resumed handshakes skip certificate verification, so the tickets
         # minted under the old certificate must be gone after a reload:
-        assert ticket_store.tickets == {}
+        assert ticket_store.store.tickets == {}
+        # a handshake that started before the swap can finish (and mint a
+        # ticket) after it: that stale-generation mint must be dropped, or a
+        # later connection could resume without ever seeing the new cert:
+        ticket_store.admit(make_session_ticket(b"stale-mint"), generation_before_swap)
+        assert ticket_store.store.tickets == {}
+        # mints from handshakes started under the current generation are kept:
+        ticket_store.admit(make_session_ticket(b"fresh-mint"), ticket_store.generation)
+        assert set(ticket_store.store.tickets) == {b"fresh-mint"}
+
+
+@unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
+class TestTicketGenerationGate(unittest.TestCase):
+    """
+    The store must never hold a ticket whose resumption secret was derived
+    under a certificate generation that is no longer current.
+    """
+
+    def test_stale_generation_adds_dropped(self):
+        from xpra.net.quic.listener import TicketGenerationGate
+        from xpra.net.quic.session_ticket_store import SessionTicketStore
+        gate = TicketGenerationGate(SessionTicketStore())
+        gate.admit(make_session_ticket(b"first"), gate.generation)
+        assert set(gate.store.tickets) == {b"first"}
+        stale_generation = gate.generation
+        # a reload: clear() both empties the store and advances the generation
+        gate.clear()
+        assert gate.store.tickets == {}
+        assert gate.generation != stale_generation
+        # a late mint from a handshake that started before the reload:
+        gate.admit(make_session_ticket(b"stale"), stale_generation)
+        assert gate.store.tickets == {}
+        # a mint from a handshake started after the reload is kept:
+        gate.admit(make_session_ticket(b"fresh"), gate.generation)
+        assert set(gate.store.tickets) == {b"fresh"}
+
+
+@unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
+class TestRefreshQuicCertificate(unittest.TestCase):
+    """
+    A listener that was still starting while reload-ssl ran must re-check the
+    disk material before it serves: whatever is on disk wins.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="xpra-reload-ssl-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _configuration_from(self, cert_path, key_path):
+        from aioquic.quic.configuration import QuicConfiguration
+        configuration = QuicConfiguration(is_client=False)
+        configuration.load_cert_chain(cert_path, key_path)
+        return configuration
+
+    def test_hot_swaps_drifted_material(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from xpra.net.quic.listener import TicketGenerationGate, refresh_quic_certificate
+        from xpra.net.quic.session_ticket_store import SessionTicketStore
+        cert1_path, key1_path = generate_pair(self.tmpdir, "old-p256", ec.SECP256R1)
+        cert2_path, key2_path = generate_pair(self.tmpdir, "new-p384", ec.SECP384R1)
+        with open(cert2_path, "rb") as f:
+            new_cert = x509.load_pem_x509_certificate(f.read())
+        configuration = self._configuration_from(cert1_path, key1_path)
+        gate = TicketGenerationGate(SessionTicketStore())
+
+        refresh_quic_certificate(configuration, gate, cert2_path, key2_path)
+
+        assert configuration.certificate == new_cert
+        # the swap cleared the ticket store through the gate:
+        assert gate.store.tickets == {}
+
+        # re-checking unchanged files changes nothing:
+        current = configuration.certificate
+        refresh_quic_certificate(configuration, gate, cert2_path, key2_path)
+        assert configuration.certificate is current
+
+    def test_keeps_material_when_files_unreadable(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from xpra.net.quic.listener import TicketGenerationGate, refresh_quic_certificate
+        from xpra.net.quic.session_ticket_store import SessionTicketStore
+        cert_path, key_path = generate_pair(self.tmpdir, "p256", ec.SECP256R1)
+        configuration = self._configuration_from(cert_path, key_path)
+        current = configuration.certificate
+        gate = TicketGenerationGate(SessionTicketStore())
+
+        # the files are gone: keep the (validated at startup) material served
+        refresh_quic_certificate(configuration, gate, "/nonexistent/cert.pem", "/nonexistent/key.pem")
+
+        assert configuration.certificate is current
+        assert gate.store.tickets == {}
 
 
 def main():

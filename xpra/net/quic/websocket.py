@@ -21,9 +21,18 @@ log = Logger("quic")
 
 class ServerWebSocketConnection(XpraQuicConnection):
     def __init__(self, connection, scope: dict,
-                 stream_id: int, transmit: Callable[[], None]):
+                 stream_id: int, transmit: Callable[[], None],
+                 substream_target_cb: Callable[["ServerWebSocketConnection"], None] | None = None):
         super().__init__(connection, stream_id, transmit, "", 0, "wss", info=None, options=None)
         self.scope: dict = scope
+        # registered with the QUIC listener when the client's hello
+        # advertises `quic.substreams` (see `enable_substreams`):
+        self._substream_target_cb = substream_target_cb
+
+    def enable_substreams(self) -> None:
+        """register this connection as the substream target for the listener"""
+        if cb := self._substream_target_cb:
+            cb(self)
 
     def get_info(self) -> dict[str, Any]:
         info = super().get_info()

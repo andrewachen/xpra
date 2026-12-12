@@ -17,7 +17,14 @@ from aioquic.h3.events import (
     HeadersReceived,
     WebTransportStreamDataReceived,
 )
-from aioquic.quic.events import ProtocolNegotiated, QuicEvent
+from aioquic.quic.connection import stream_is_client_initiated, stream_is_unidirectional
+from aioquic.quic.events import (
+    ProtocolNegotiated,
+    QuicEvent,
+    StopSendingReceived,
+    StreamDataReceived,
+    StreamReset,
+)
 
 from xpra.net.http.common import check_origin
 from xpra.net.quic.common import MAX_DATAGRAM_FRAME_SIZE
@@ -41,6 +48,11 @@ quic_logger = QuicLogger()
 
 Handler = HttpRequestHandler | ServerWebSocketConnection | ServerWebTransportConnection
 
+# client->server substream identification: the header "xpra:<type>\n" must be
+# the first bytes on the stream, accumulated up to this cap while probing:
+SUBSTREAM_PREFIX = b"xpra:"
+MAX_SUBSTREAM_HEADER_SIZE = 32
+
 
 class HttpServerProtocol(XpraQuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
@@ -49,12 +61,107 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
         self.http_origin: str = getattr(self._xpra_server, "http_origin", "auto")
         super().__init__(*args, **kwargs)
         self._handlers: dict[int, Handler] = {}
+        # client->server substream demux state:
+        # the websocket handler that owns the negotiated session, registered
+        # explicitly when the client's hello advertises `quic.substreams`:
+        self._substream_target: ServerWebSocketConnection | None = None
+        self._substream_handlers: dict[int, ServerWebSocketConnection] = {}
+        self._pending_substreams: dict[int, bytes] = {}
+        self._substream_passthrough: set[int] = set()
         self._http: H3Connection | None = None
         self.transport: asyncio.BaseTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         super().connection_made(transport)
         self.transport = transport
+
+    def enable_substream_interception(self, handler: ServerWebSocketConnection) -> None:
+        """Register the handler that owns the negotiated session, so client
+        substreams are routed to it explicitly (never by scanning handlers)."""
+        log(f"enable_substream_interception({handler})")
+        self._substream_target = handler
+
+    def _handle_substream_event(self, event: QuicEvent) -> bool:
+        """
+        Client->server substream demux, runs before the HTTP/3 layer.
+        Returns True when the event has been consumed.
+
+        A stream is claimed only when its first data starts with the
+        "xpra:" prefix (or is a strict prefix of it, accumulated up to
+        `MAX_SUBSTREAM_HEADER_SIZE` bytes). Anything else is permanently
+        marked as HTTP/3 passthrough and the buffered chunks are replayed
+        to `_http.handle_event` unmodified.
+        """
+        stream_id = event.stream_id
+        if stream_id in self._substream_passthrough:
+            return False
+        if stream_id in self._handlers:
+            # a stream managed by H3 (the main websocket request, HTTP or WebTransport):
+            return False
+        handler = self._substream_handlers.get(stream_id)
+        if handler is not None:
+            if isinstance(event, StreamDataReceived):
+                log(f"substream {stream_id}: received {len(event.data)} bytes")
+                handler.put_raw_substream_data(event.data, stream_id)
+                return True
+            # the peer aborted a registered substream: stop routing it
+            log.warn(f"Warning: client substream {stream_id} reset by the peer "
+                     f"(error {getattr(event, 'error_code', 0)})")
+            del self._substream_handlers[stream_id]
+            return True
+        if not isinstance(event, StreamDataReceived):
+            # resets / stop-sending for streams we have not registered:
+            # not ours, the HTTP/3 layer keeps them
+            self._pending_substreams.pop(stream_id, None)
+            return False
+        if not stream_is_client_initiated(stream_id) or stream_is_unidirectional(stream_id):
+            return False
+        data = self._pending_substreams.pop(stream_id, b"") + event.data
+        if not data.startswith(SUBSTREAM_PREFIX):
+            if SUBSTREAM_PREFIX.startswith(data) and not event.end_stream:
+                # still a possible prefix of the substream header, keep accumulating:
+                self._pending_substreams[stream_id] = data
+                return True
+            # not a substream: permanent HTTP/3 passthrough, replay what we buffered
+            self._substream_passthrough.add(stream_id)
+            self._replay_substream_data(stream_id, data, event.end_stream)
+            return True
+        if b"\n" not in data:
+            if not event.end_stream and len(data) < MAX_SUBSTREAM_HEADER_SIZE:
+                # wait for the newline-terminated header line:
+                self._pending_substreams[stream_id] = data
+                return True
+            self._substream_passthrough.add(stream_id)
+            self._replay_substream_data(stream_id, data, event.end_stream)
+            return True
+        header, remainder = data.split(b"\n", 1)
+        try:
+            stream_type = header[len(SUBSTREAM_PREFIX):].decode("ascii")
+        except UnicodeDecodeError:
+            log.warn(f"Warning: invalid client substream header on stream {stream_id}")
+            self._substream_passthrough.add(stream_id)
+            self._replay_substream_data(stream_id, data, event.end_stream)
+            return True
+        handler = self._substream_target
+        assert handler is not None, "substream demux engaged without a target handler"
+        self._substream_handlers[stream_id] = handler
+        log.info(f"new client substream {stream_id} for {stream_type!r} packets")
+        if remainder:
+            log(f"substream {stream_id}: delivering {len(remainder)} bytes after the header")
+            handler.put_raw_substream_data(remainder, stream_id)
+        return True
+
+    def _replay_substream_data(self, stream_id: int, data: bytes, end_stream: bool) -> None:
+        """feed buffered data back to the HTTP/3 layer: this sid is not a substream"""
+        log(f"substream {stream_id}: not an xpra substream, replaying {len(data)} bytes to HTTP/3")
+        if self._http is None:
+            # cannot happen: interception only engages after the HTTP/3 layer exists
+            log.error("Error: no HTTP/3 connection to replay substream data on stream %i", stream_id)
+            return
+        http_events = self._http.handle_event(StreamDataReceived(
+            stream_id=stream_id, data=data, end_stream=end_stream))
+        for http_event in http_events:
+            self.http_event_received(http_event)
 
     def quic_event_received(self, event: QuicEvent) -> None:
         log("hsp:quic_event_received(%s)", Ellipsizer(event))
@@ -63,7 +170,12 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
             # WebTransport needs datagrams, which QUIC only accepts with a `MAX_DATAGRAM_FRAME_SIZE`:
             enable_webtransport = bool(self.quic_connection.configuration.max_datagram_frame_size)
             self._http = H3Connection(self.quic_connection, enable_webtransport=enable_webtransport)
-        #  pass event to the HTTP layer
+        # client->server substream demux, before the HTTP/3 layer:
+        if isinstance(event, (StreamDataReceived, StreamReset, StopSendingReceived)) \
+                and self._substream_target is not None \
+                and self._handle_substream_event(event):
+            return
+        #  pass event to the HTTP layer
         log(f"hsp:quic_event_received(..) http={self._http}")
         if self._http is not None:
             for http_event in self._http.handle_event(event):
@@ -152,7 +264,8 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
             }
             wsc = ServerWebSocketConnection(connection=self._http, scope=scope,
                                             stream_id=event.stream_id,
-                                            transmit=self.transmit)
+                                            transmit=self.transmit,
+                                            substream_target_cb=self.enable_substream_interception)
             socket_options = {}
             self._xpra_server.make_protocol("quic", wsc, socket_options, protocol_class=WebSocketProtocol)
             return wsc

@@ -1102,6 +1102,12 @@ class NetworkServer(StubSubsystem):
         netlog("accept_protocol(%s, %s)", proto, c)
         self.accept_connection(proto)
         proto.parse_remote_caps(c)
+        # client->server QUIC substreams: enable interception when the client
+        # advertises them. We advertised `quic.substreams` in our own hello,
+        # which is what made the client allocate substreams in the first place:
+        conn = getattr(proto, "_conn", None)
+        if c.boolget("quic.substreams") and hasattr(conn, "enable_substreams"):
+            conn.enable_substreams()
 
     def accept_connection(self, proto: SocketProtocol) -> None:
         netlog("accept_connection(%s)", proto)

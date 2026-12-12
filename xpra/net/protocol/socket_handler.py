@@ -128,6 +128,13 @@ class ReceiveState:
     raw_packets: dict[int, SizedBuffer] = field(default_factory=dict)
 
 
+@dataclass
+class SubstreamParseState:
+    """per-substream reassembly state, see `do_substream_parse_loop`"""
+    receive_state: ReceiveState = field(default_factory=ReceiveState)
+    pending: bytearray = field(default_factory=bytearray)
+
+
 def install_parse_thread_seccomp(socktype: str) -> None:
     # install the network parse thread seccomp filter (thread-local, runs once at thread start)
     # this is a no-op unless enabled via the `XPRA_SECCOMP_PARSE` / `XPRA_SECCOMP` environment variables
@@ -280,6 +287,11 @@ class SocketProtocol:
         # empty until we have parsed the peer's `hello` (see `parse_datagram_caps`):
         self.datagram_packet_types: Sequence[str] = ()
         self.datagram_stats: dict[str, int] = {"received": 0, "invalid": 0, "dropped": 0}
+        # QUIC substreams: data queued by `substream_read_queue_put` is parsed
+        # by a dedicated thread with per-stream state (`SubstreamParseState`),
+        # so substream records cannot interleave with main stream parsing:
+        self._substream_read_queue: SimpleQueue[tuple[int, SizedBuffer] | None] = SimpleQueue()
+        self._substream_parse_thread: Thread | None = None
         if hasattr(conn, "datagram_received"):
             # each datagram is a self-contained record, parsed and dispatched straight away:
             conn.datagram_received = self.process_datagram
@@ -1160,6 +1172,84 @@ class SocketProtocol:
             if not self.process_payload(state, info, payload):
                 return
 
+    def substream_read_queue_put(self, data: SizedBuffer, stream_id: int = 1) -> None:
+        """
+        Deliver data received on a QUIC substream.
+        Parsed by a dedicated thread with per-stream state
+        (see `SubstreamParseState`), so substream records cannot interleave
+        with the main stream's parse state.
+        """
+        if self._closed or data is None:
+            return
+        if not self._substream_parse_thread:
+            self.start_substream_parse_thread()
+        self._substream_read_queue.put((stream_id, data))
+
+    def start_substream_parse_thread(self) -> None:
+        with self._threading_lock:
+            if self._substream_parse_thread:
+                return
+            self._substream_parse_thread = start_thread(self._substream_parse_loop, "substream-parse", daemon=True)
+
+    def _substream_parse_loop(self) -> None:
+        log("substream_parse_loop starting")
+        conn = self._conn
+        if conn is not None:
+            install_parse_thread_seccomp(conn.socktype)
+        try:
+            self.do_substream_parse_loop()
+        except Exception as e:
+            if self._closed:
+                return
+            self._internal_error("error in network substream parsing", e, exc_info=True)
+
+    def do_substream_parse_loop(self) -> None:
+        """
+        Parse packets arriving on QUIC substreams.
+
+        Each substream keeps its own `SubstreamParseState` (ReceiveState and
+        reassembly buffer), so records from different streams never
+        interleave: QUIC preserves order within a stream only.
+        """
+        streams: dict[int, SubstreamParseState] = {}
+        while not self._closed:
+            entry = self._substream_read_queue.get()
+            if not entry:
+                eventlog("substream parse thread: empty marker, exiting")
+                return
+            stream_id, data = entry
+            state = streams.get(stream_id)
+            if state is None:
+                state = streams[stream_id] = SubstreamParseState()
+            state.pending += data
+            while self.parse_substream_record(state):
+                pass
+
+    def parse_substream_record(self, state: SubstreamParseState) -> bool:
+        """
+        Parse one complete record from a substream reassembly buffer.
+        Returns False when more data is needed (or the record was invalid).
+        """
+        pending = state.pending
+        if len(pending) < HEADER_SIZE:
+            return False
+        header = bytes(pending[:HEADER_SIZE])
+        if header[0] != PACKET_HEADER_CHAR:
+            self.invalid_header(self, header, f"invalid packet header byte {hex(header[0])}")
+            pending.clear()
+            return False
+        info = self.parse_packet_header(header)
+        if info is None:
+            pending.clear()
+            return False
+        size = HEADER_SIZE + info.payload_size
+        if len(pending) < size:
+            # incomplete record, wait for the rest to arrive
+            return False
+        payload = bytes(pending[HEADER_SIZE:size])
+        del pending[:size]
+        return self.process_payload(state.receive_state, info, payload)
+
     def process_datagram(self, record: SizedBuffer) -> None:
         """
         Datagrams may be lost or re-ordered, so each one must be a complete packet.
@@ -1588,5 +1678,7 @@ class SocketProtocol:
         owq = self._write_queue
         self._write_queue = exit_queue()
         force_flush_queue(owq)
+        # wake the substream parse thread, if one was started:
+        self._substream_read_queue.put(None)
         # just in case the read thread is waiting again:
         self._source_has_more.set()

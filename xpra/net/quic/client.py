@@ -13,7 +13,7 @@ from typing import cast
 from collections.abc import Callable
 
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import QuicEvent
+from aioquic.quic.events import QuicEvent, StreamDataReceived, StreamReset, StopSendingReceived
 from aioquic.quic.packet import QuicErrorCode
 from aioquic.h3.connection import H3_ALPN
 from aioquic.h3.connection import H3Connection
@@ -34,7 +34,7 @@ from xpra.net.common import pretty_socket
 from xpra.net.socket_util import create_udp_socket
 from xpra.net.tls.parsing import parse_ssl_verify_mode
 from xpra.net.aio.thread import get_threaded_loop
-from xpra.net.quic.connection import XpraQuicConnection
+from xpra.net.quic.connection import XpraQuicConnection, INPUT_STREAM_TYPE
 from xpra.net.quic.common import USER_AGENT, MAX_DATAGRAM_FRAME_SIZE, binary_headers
 from xpra.net.quic.congestion import CONGESTION_CONTROL_ALGORITHM
 from xpra.net.quic.protocol import XpraQuicConnectionProtocol
@@ -58,6 +58,12 @@ WS_HEADERS: dict[str, str | int] = {
     "user-agent": USER_AGENT,
 }
 
+# route these client->server packet type prefixes to the shared input substream:
+CLIENT_SUBSTREAM_PACKET_TYPES = tuple(x.strip() for x in os.environ.get(
+    "XPRA_QUIC_CLIENT_SUBSTREAM_PACKET_TYPES",
+    "key-,pointer"
+).split(",") if x.strip())
+
 WT_HEADERS: dict[str, str] = {
     ":method": "CONNECT",
     ":scheme": "https",
@@ -69,9 +75,35 @@ WT_HEADERS: dict[str, str] = {
 class ClientWebSocketConnection(XpraQuicConnection):
 
     def __init__(self, connection: H3Connection, stream_id: int, transmit: Callable[[], None],
-                 host: str, port: int, info=None, options=None):
+                 host: str, port: int, info=None, options=None,
+                 register_substream: Callable[[int, "ClientWebSocketConnection"], None] | None = None):
         super().__init__(connection, stream_id, transmit, host, port, "wss", info, options)
         self.write_buffer = SimpleQueue()
+        # packet type prefixes routed to the shared input substream:
+        self._substream_packet_types = CLIENT_SUBSTREAM_PACKET_TYPES
+        self._register_substream = register_substream
+
+    def enable_substreams(self) -> None:
+        """
+        Enable client->server substreams.
+        Called when the server hello advertises `quic.substreams`.
+        """
+        if self._use_substreams or not self._substream_packet_types:
+            return
+        log.info("enabling client->server QUIC substreams for: %s",
+                 ", ".join(self._substream_packet_types))
+
+        def allocate() -> None:
+            # runs on the asyncio loop:
+            if self.closed:
+                return
+            if self._allocate_substream(INPUT_STREAM_TYPE):
+                # flip the flag only once the substream exists, so the
+                # websocket framing decision can never precede the routing
+                # it implies:
+                self._use_substreams = True
+
+        get_threaded_loop().call(allocate)
 
     def flush_writes(self) -> None:
         # flush the buffered writes:
@@ -189,15 +221,23 @@ class WebSocketClient(XpraQuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._websockets: dict[int, ClientWebSocketConnection] = {}
+        # our own client-initiated substream ids, so their events never reach H3:
+        self._substream_map: dict[int, ClientWebSocketConnection] = {}
         quic = self.quic_connection
         # datagrams are only enabled when QUIC accepts them (see `MAX_DATAGRAM_FRAME_SIZE`):
         self._http: H3Connection = H3Connection(quic, enable_datagrams=bool(quic.configuration.max_datagram_frame_size))
+
+    def register_substream(self, stream_id: int, handler: ClientWebSocketConnection) -> None:
+        """register a client-initiated substream so its events bypass H3"""
+        log(f"register_substream({stream_id}, {handler})")
+        self._substream_map[stream_id] = handler
 
     def open(self, host: str, port: int, path: str) -> ClientWebSocketConnection:
         log(f"open({host}, {port}, {path})")
         stream_id = self.quic_connection.get_next_available_stream_id()
         websocket = ClientWebSocketConnection(self._http, stream_id, self.transmit,
-                                              host, port)
+                                              host, port,
+                                              register_substream=self.register_substream)
         self._websockets[stream_id] = websocket
         headers = {
             ":authority": host,
@@ -211,8 +251,24 @@ class WebSocketClient(XpraQuicConnectionProtocol):
 
     def quic_event_received(self, event: QuicEvent) -> None:
         super().quic_event_received(event)
+        # consume events on our own client-initiated substreams before the
+        # HTTP/3 layer sees them (it knows nothing about these streams):
+        if isinstance(event, (StreamDataReceived, StreamReset, StopSendingReceived)) \
+                and event.stream_id in self._substream_map:
+            self._own_substream_event(event)
+            return
         for http_event in self._http.handle_event(event):
             self.http_event_received(http_event)
+
+    def _own_substream_event(self, event: QuicEvent) -> None:
+        """events on our own input substreams: we never receive application data on them"""
+        if isinstance(event, StreamDataReceived) and event.data:
+            log.warn(f"Warning: unexpected {len(event.data)} bytes received on client substream {event.stream_id}")
+        elif isinstance(event, StreamReset):
+            log.warn(f"Warning: client substream {event.stream_id} was reset by the peer")
+            self._substream_map.pop(event.stream_id, None)
+        else:
+            log(f"stop-sending received on client substream {event.stream_id}")
 
     def http_event_received(self, event: H3Event) -> None:
         if not isinstance(event, (HeadersReceived, DataReceived, DatagramReceived)):

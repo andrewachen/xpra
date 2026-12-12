@@ -717,10 +717,23 @@ class AudioSink(AudioPipeline):
             server_time_ms = metadata.get("time", 0)
         if not server_time_ms:
             return
-        client_now = monotonic()
+        self._measure_delay(server_time_ms, monotonic())
+
+    def _measure_delay(self, server_time_ms: int, client_now: float) -> None:
+        """Feed one (server timestamp, client arrival) pair into the histogram.
+
+        Shared by the ordered-stream path (metadata timestamps, see
+        `_measure_jitter`) and the RTP path (post-jitterbuffer pad probe).
+        """
         if self._last_audio_arrival > 0 and self._last_audio_server_time > 0:
             arrival_diff = (client_now - self._last_audio_arrival) * 1000
             send_diff = server_time_ms - self._last_audio_server_time
+            if send_diff <= 0:
+                # reordered or duplicate packet: the server timestamp went
+                # backwards. ignore it AND keep the reference pair unchanged —
+                # stepping `_last_audio_server_time` backwards would inflate D
+                # on the next in-order packet and falsely trigger peak hold:
+                return
             D = max(0.0, arrival_diff - send_diff)
             # filter out gaps (> 2s = outage recovery):
             if arrival_diff < 2000 and send_diff < 2000:

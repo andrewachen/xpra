@@ -38,6 +38,7 @@ class WebSocketProtocol(SocketProtocol):
         # wire up raw substream delivery to bypass websocket framing:
         if hasattr(self._conn, "_raw_read_cb"):
             self._conn._raw_read_cb = self.substream_read_queue_put
+            self._conn._substream_drop_cb = self.drop_substream_state
 
     def __repr__(self):
         return f"WebSocket({self._conn})"
@@ -85,9 +86,9 @@ class WebSocketProtocol(SocketProtocol):
         eventlog(f"send_ws_close({code}, {reason}) {data=!r}")
         self.flush_then_close(None, data)
 
-    def make_wsframe_header(self, packet_type: str, items: list[SizedBuffer]) -> bytes:
-        is_substream = getattr(self._conn, "is_substream_packet", None)
-        if is_substream and is_substream(packet_type):
+    def make_wsframe_header(self, packet_type: str, items: list[SizedBuffer],
+                            is_substream: bool = False) -> bytes:
+        if is_substream:
             # this packet is routed to a dedicated raw QUIC substream:
             # the payload must stay a raw xpra record, no websocket framing
             log("make_wsframe_header(%s) substream packet, no websocket framing", packet_type)

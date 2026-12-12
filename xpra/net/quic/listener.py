@@ -68,6 +68,9 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
         self._substream_handlers: dict[int, ServerWebSocketConnection] = {}
         self._pending_substreams: dict[int, bytes] = {}
         self._substream_passthrough: set[int] = set()
+        # substreams the peer already reset: swallow any further events for them
+        # (a stop-sending paired with a reset must not reach the HTTP/3 layer)
+        self._substream_closed: set[int] = set()
         self._http: H3Connection | None = None
         self.transport: asyncio.BaseTransport | None = None
 
@@ -99,20 +102,40 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
             # a stream managed by H3 (the main websocket request, HTTP or WebTransport):
             return False
         handler = self._substream_handlers.get(stream_id)
+        if handler is None and stream_id in self._substream_closed:
+            # the peer already reset this substream: swallow everything it may
+            # still send for it (a stop-sending paired with the reset must
+            # not reach the HTTP/3 layer, which knows nothing about this stream)
+            log(f"substream {stream_id}: ignoring {type(event).__name__} for a reset stream")
+            return True
         if handler is not None:
             if isinstance(event, StreamDataReceived):
                 log(f"substream {stream_id}: received {len(event.data)} bytes")
                 handler.put_raw_substream_data(event.data, stream_id)
                 return True
-            # the peer aborted a registered substream: stop routing it
-            log.warn(f"Warning: client substream {stream_id} reset by the peer "
-                     f"(error {getattr(event, 'error_code', 0)})")
-            del self._substream_handlers[stream_id]
+            if isinstance(event, StreamReset):
+                # the peer aborted a registered substream: stop routing it,
+                # forget its parse state, and swallow any further events for it
+                # (a stop-sending paired with the reset must not reach HTTP/3)
+                log.warn(f"Warning: client substream {stream_id} reset by the peer "
+                         f"(error {getattr(event, 'error_code', 0)})")
+                del self._substream_handlers[stream_id]
+                self._substream_closed.add(stream_id)
+                handler.drop_substream_parse_state(stream_id)
+                return True
+            # stop-sending only asks us to stop SENDING on the stream,
+            # which we never do: keep the handler so later data on it is
+            # still routed here (deleting it would re-enter the probe and
+            # replay the substream's data to the HTTP/3 layer)
+            log(f"substream {stream_id}: stop-sending received, handler kept")
             return True
         if not isinstance(event, StreamDataReceived):
-            # resets / stop-sending for streams we have not registered:
-            # not ours, the HTTP/3 layer keeps them
-            self._pending_substreams.pop(stream_id, None)
+            if isinstance(event, StreamReset):
+                # a probe aborted by the peer: its buffered bytes are gone
+                self._pending_substreams.pop(stream_id, None)
+            # stop-sending does not abort a probe: preserve any buffered bytes.
+            # Either way the HTTP/3 layer keeps these events (it may need them
+            # for its own streams)
             return False
         if not stream_is_client_initiated(stream_id) or stream_is_unidirectional(stream_id):
             return False
@@ -135,6 +158,14 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
             self._replay_substream_data(stream_id, data, event.end_stream)
             return True
         header, remainder = data.split(b"\n", 1)
+        if len(header) + 1 > MAX_SUBSTREAM_HEADER_SIZE:
+            # a single chunk can carry the newline beyond the cap,
+            # the size limit applies to the complete header line:
+            log.warn(f"Warning: client substream header too long on stream {stream_id} "
+                     f"({len(header)} bytes)")
+            self._substream_passthrough.add(stream_id)
+            self._replay_substream_data(stream_id, data, event.end_stream)
+            return True
         try:
             stream_type = header[len(SUBSTREAM_PREFIX):].decode("ascii")
         except UnicodeDecodeError:

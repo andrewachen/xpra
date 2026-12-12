@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, DatagramReceived, H3Event
 from aioquic.h3.exceptions import H3Error
+from aioquic.quic.exceptions import QuicError
 from aioquic.quic.packet import QuicErrorCode
 
 from xpra.exit_codes import ExitCode
@@ -76,13 +77,15 @@ class XpraQuicConnection(Connection):
         # client->server substream send state (configured by the client subclass):
         self._packet_type_streams: dict[str, int] = {}
         self._substream_ids: set[int] = set()
-        self._pending_substreams: set[str] = set()
         self._use_substreams: bool = False
         self._substream_packet_types: tuple[str, ...] = ()
         self._register_substream: Callable | None = None
         # delivers raw substream data to the packet parser,
         # wired by `WebSocketProtocol` (see `substream_read_queue_put`):
         self._raw_read_cb: Callable[[bytes, int], None] | None = None
+        # tells the packet parser to forget a reset substream's state,
+        # wired by `WebSocketProtocol` (see `drop_substream_state`):
+        self._substream_drop_cb: Callable[[int], None] | None = None
         log("QUIC congestion controller for %s: %s", self, self.congestion_control)
 
     def __repr__(self):
@@ -160,51 +163,48 @@ class XpraQuicConnection(Connection):
         return self.stream_write(buf, packet_type)
 
     def stream_write(self, buf, packet_type: str) -> int:
+        """
+        Write to the main websocket stream (HTTP/3 DATA framing, or a datagram
+        when the packet type qualifies and one fits).
+        Substream routing is never evaluated here: the protocol's format thread
+        decides once per packet (see `is_substream_packet`) and carries that
+        decision with the queued buffers, so the write thread cannot disagree
+        with the framing it queued (a packet must never end up WS-framed on a
+        substream, or raw on the main stream).
+        """
         data = memoryview_to_bytes(buf)
         if not packet_type:
             log.warn(f"Warning: missing packet type for {data}")
-        stream_id = self.get_packet_stream_id(packet_type)
-        log("quic.stream_write(%s, %s) using stream id %s", Ellipsizer(buf), packet_type, stream_id)
+        log("quic.stream_write(%s, %s) using stream id %s", Ellipsizer(buf), packet_type, self.stream_id)
 
-        def do_write() -> None:
+        def do_write_main() -> None:
             # aioquic is not thread safe, this runs in the asyncio loop thread
             if self.closed:
                 log(f"connection is already closed, packet {packet_type} dropped")
                 return
             try:
-                # process any pending substream allocations (we're on the asyncio loop now):
-                if self._pending_substreams:
-                    pending = list(self._pending_substreams)
-                    self._pending_substreams.clear()
-                    log(f"allocating pending substreams: {pending}")
-                    for stream_type in pending:
-                        self._allocate_substream(stream_type)
                 # decide here, so the datagram capacity cannot change before it is used:
-                if stream_id in self._substream_ids:
-                    # dedicated raw QUIC substream: the payload is a raw xpra record,
-                    # the format thread skipped websocket framing for it
-                    # (see `is_substream_packet`):
-                    self.do_write_substream(stream_id, data)
-                elif self.use_datagram(data, packet_type):
+                if self.use_datagram(data, packet_type):
                     self.do_write_datagram(data)
                 else:
-                    self.do_write(stream_id, data)
+                    self.do_write(self.stream_id, data)
                 self.transmit()
-            except H3Error:
+            except (H3Error, QuicError):
                 if self.closed or self.connection.quic_connection.is_closing():
                     log(f"connection is already closed, packet {packet_type} dropped")
                     return
                 raise
 
-        get_threaded_loop().call(do_write)
+        get_threaded_loop().call(do_write_main)
         return len(buf)
 
     def is_substream_packet(self, packet_type: str) -> bool:
         """
         True when `packet_type` is routed to a dedicated raw QUIC substream.
-        The format thread uses this to skip websocket framing for such packets,
-        so it must agree with the routing decision (`get_packet_stream_id`):
-        it only turns True once the substream is actually allocated.
+        Called once by the protocol's format thread, which then queues the
+        packet without websocket framing and with the routing decision attached;
+        the write thread sends such buffers via `write_substream` and everything
+        else via `stream_write`, so framing and routing always agree.
         """
         if not self._use_substreams or not packet_type:
             return False
@@ -212,20 +212,40 @@ class XpraQuicConnection(Connection):
             return False
         return self._packet_type_streams.get(INPUT_STREAM_TYPE) in self._substream_ids
 
-    def get_packet_stream_id(self, packet_type: str) -> int:
-        """ which QUIC stream a packet of this type must be written to """
-        if self.closed or not self._use_substreams or not packet_type:
-            return self.stream_id
-        if not any(packet_type.startswith(x) for x in self._substream_packet_types):
-            return self.stream_id
+    def write_substream(self, buf, packet_type: str = "") -> int:
+        """
+        Raw write of a buffer to the dedicated input substream.
+        The routing decision was already made by the format thread
+        (`is_substream_packet`): here we only resolve the allocated stream id.
+        """
+        data = memoryview_to_bytes(buf)
+        log("quic.write_substream(%s, %s) on stream %s", Ellipsizer(buf), packet_type,
+            self._packet_type_streams.get(INPUT_STREAM_TYPE))
         stream_id = self._packet_type_streams.get(INPUT_STREAM_TYPE)
-        if stream_id is not None:
-            return stream_id
-        # reserve the stream so we don't retry on the next packet;
-        # the actual allocation happens on the asyncio loop in `_allocate_substream`
-        self._packet_type_streams[INPUT_STREAM_TYPE] = self.stream_id
-        self._pending_substreams.add(INPUT_STREAM_TYPE)
-        return self.stream_id
+        if self.closed or stream_id is None or stream_id not in self._substream_ids:
+            # cannot happen when the format thread decided correctly:
+            # the substream is allocated before `is_substream_packet` turns True.
+            # Dropping the packet is the only safe fallback: writing these
+            # unframed bytes to the main stream would corrupt its framing.
+            log.error(f"Error: no allocated substream for {packet_type!r}, dropping {len(data)} bytes")
+            return len(data)
+
+        def do_write() -> None:
+            # aioquic is not thread safe, this runs in the asyncio loop thread
+            if self.closed:
+                log(f"connection is already closed, packet {packet_type} dropped")
+                return
+            try:
+                self.do_write_substream(stream_id, data)
+                self.transmit()
+            except (H3Error, QuicError):
+                if self.closed or self.connection.quic_connection.is_closing():
+                    log(f"connection is already closed, packet {packet_type} dropped")
+                    return
+                raise
+
+        get_threaded_loop().call(do_write)
+        return len(data)
 
     def _allocate_substream(self, stream_type: str) -> bool:
         """
@@ -247,6 +267,9 @@ class XpraQuicConnection(Connection):
         header = f"xpra:{stream_type}\n".encode()
         log(f"sending substream header on stream {stream_id}: {header!r}")
         quic.send_stream_data(stream_id, header)
+        # aioquic only emits queued frames on transmit, make sure the header
+        # goes out promptly (the peer demuxes on it being the first bytes):
+        self.transmit()
         self._substream_ids.add(stream_id)
         self._packet_type_streams[stream_type] = stream_id
         log.info(f"new substream {stream_id} for {stream_type!r} packets")
@@ -260,6 +283,21 @@ class XpraQuicConnection(Connection):
         self.output_bytecount += len(data)
         self.output_writecount += 1
 
+    def disable_substream(self, stream_id: int, reason: str) -> None:
+        """
+        The peer reset our substream (or sent stop-sending): it can no longer
+        carry packets, so routing falls back to the main stream.
+        Packets already queued with the substream decision are dropped by
+        `write_substream` (writing them unframed to the main stream would
+        corrupt its framing).
+        """
+        self._substream_ids.discard(stream_id)
+        for stream_type, sid in list(self._packet_type_streams.items()):
+            if sid == stream_id:
+                del self._packet_type_streams[stream_type]
+        self._use_substreams = False
+        log.warn(f"Warning: substream {stream_id} {reason}, routing falls back to the main stream")
+
     def put_raw_substream_data(self, data: bytes, stream_id: int = 1) -> None:
         """ deliver substream data directly to the packet parser, bypassing websocket framing """
         log(f"put_raw_substream_data: {len(data)} bytes on stream {stream_id}")
@@ -268,6 +306,11 @@ class XpraQuicConnection(Connection):
             self._raw_read_cb(data, stream_id)
         else:
             log.warn("Warning: raw substream data received but no parser callback set")
+
+    def drop_substream_parse_state(self, stream_id: int) -> None:
+        """ the peer reset this client substream: the parser can forget its state """
+        if cb := self._substream_drop_cb:
+            cb(stream_id)
 
     def use_datagram(self, data: bytes, packet_type: str) -> bool:
         """ called from the asyncio loop thread """

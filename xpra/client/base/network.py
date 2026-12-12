@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 from xpra.net import compression
 from xpra.net.common import FULL_INFO, pretty_socket, MIN_PROTOCOL_VERSION
-from xpra.net.net_util import get_network_caps, get_info
+from xpra.net.net_util import get_network_caps, get_info, quic_substreams_available
 from xpra.client.base.stub import StubClientSubsystem
 from xpra.util.objects import typedict
 from xpra.log import Logger
@@ -57,8 +57,10 @@ class Network(StubClientSubsystem):
         p.set_compression_level(self.compression_level)
         p.enable_compressor_from_caps(caps)
         p.parse_remote_caps(caps)
-        # enable client->server QUIC substreams if the server supports them:
-        if caps.boolget("quic.substreams"):
+        # enable client->server QUIC substreams only when BOTH directions
+        # advertised the capability (our own hello via `quic_substreams_available`,
+        # the server's hello via the caps):
+        if quic_substreams_available() and caps.boolget("quic.substreams"):
             conn = getattr(p, "_conn", None)
             if conn and hasattr(conn, "enable_substreams"):
                 conn.enable_substreams()

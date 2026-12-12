@@ -59,10 +59,12 @@ WS_HEADERS: dict[str, str | int] = {
 }
 
 # route these client->server packet type prefixes to the shared input substream
-# (the client sends "keyboard-event" and "pointer-*" packets):
+# (the client sends "keyboard-event", "pointer-*" and "window-focus" packets;
+# window-focus is a dependent state change of input: it must share the input
+# stream's ordering with the keyboard and pointer events that cause it):
 CLIENT_SUBSTREAM_PACKET_TYPES = tuple(x.strip() for x in os.environ.get(
     "XPRA_QUIC_CLIENT_SUBSTREAM_PACKET_TYPES",
-    "keyboard,pointer"
+    "keyboard,pointer,window-focus"
 ).split(",") if x.strip())
 
 WT_HEADERS: dict[str, str] = {
@@ -83,14 +85,19 @@ class ClientWebSocketConnection(XpraQuicConnection):
         # packet type prefixes routed to the shared input substream:
         self._substream_packet_types = CLIENT_SUBSTREAM_PACKET_TYPES
         self._register_substream = register_substream
+        # set while the allocation call is scheduled but has not run yet,
+        # so a second `enable_substreams` call cannot schedule a second allocation:
+        self._substream_scheduled: bool = False
 
     def enable_substreams(self) -> None:
         """
         Enable client->server substreams.
         Called when the server hello advertises `quic.substreams`.
+        Idempotent: a second call (before or after the allocation ran) is a no-op.
         """
-        if self._use_substreams or not self._substream_packet_types:
+        if self._use_substreams or self._substream_scheduled or not self._substream_packet_types:
             return
+        self._substream_scheduled = True
         log.info("enabling client->server QUIC substreams for: %s",
                  ", ".join(self._substream_packet_types))
 
@@ -224,6 +231,9 @@ class WebSocketClient(XpraQuicConnectionProtocol):
         self._websockets: dict[int, ClientWebSocketConnection] = {}
         # our own client-initiated substream ids, so their events never reach H3:
         self._substream_map: dict[int, ClientWebSocketConnection] = {}
+        # substreams the peer already reset: swallow any further events for them
+        # (a stop-sending paired with a reset must not reach the HTTP/3 layer):
+        self._substream_closed: set[int] = set()
         quic = self.quic_connection
         # datagrams are only enabled when QUIC accepts them (see `MAX_DATAGRAM_FRAME_SIZE`):
         self._http: H3Connection = H3Connection(quic, enable_datagrams=bool(quic.configuration.max_datagram_frame_size))
@@ -255,7 +265,8 @@ class WebSocketClient(XpraQuicConnectionProtocol):
         # consume events on our own client-initiated substreams before the
         # HTTP/3 layer sees them (it knows nothing about these streams):
         if isinstance(event, (StreamDataReceived, StreamReset, StopSendingReceived)) \
-                and event.stream_id in self._substream_map:
+                and (event.stream_id in self._substream_map
+                     or event.stream_id in self._substream_closed):
             self._own_substream_event(event)
             return
         for http_event in self._http.handle_event(event):
@@ -263,13 +274,30 @@ class WebSocketClient(XpraQuicConnectionProtocol):
 
     def _own_substream_event(self, event: QuicEvent) -> None:
         """events on our own input substreams: we never receive application data on them"""
+        stream_id = event.stream_id
+        if stream_id in self._substream_closed:
+            log(f"ignoring {type(event).__name__} for already-reset client substream {stream_id}")
+            return
+        handler = self._substream_map.get(stream_id)
         if isinstance(event, StreamDataReceived) and event.data:
-            log.warn(f"Warning: unexpected {len(event.data)} bytes received on client substream {event.stream_id}")
-        elif isinstance(event, StreamReset):
-            log.warn(f"Warning: client substream {event.stream_id} was reset by the peer")
-            self._substream_map.pop(event.stream_id, None)
+            log.warn(f"Warning: unexpected {len(event.data)} bytes received on client substream {stream_id}")
+            return
+        if isinstance(event, StreamReset):
+            log.warn(f"Warning: client substream {stream_id} was reset by the peer")
+            self._substream_map.pop(stream_id, None)
+            self._substream_closed.add(stream_id)
+            reason = "was reset by the peer"
         else:
-            log(f"stop-sending received on client substream {event.stream_id}")
+            # stop-sending only stops our sending direction: keep the handler
+            # registered so any further events on this stream stay swallowed
+            log(f"stop-sending received on client substream {stream_id}")
+            reason = "received stop-sending from the peer"
+        if handler:
+            # the substream can no longer carry packets: routing must fall
+            # back to the main stream (the handler's next packets get framed
+            # and written there), while packets already queued with the
+            # substream decision are dropped
+            handler.disable_substream(stream_id, reason)
 
     def http_event_received(self, event: H3Event) -> None:
         if not isinstance(event, (HeadersReceived, DataReceived, DatagramReceived)):

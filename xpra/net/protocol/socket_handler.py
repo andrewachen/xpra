@@ -93,8 +93,8 @@ PACKET_HEADER_CHAR = ord("P")
 LOCAL_PACKET_TYPES: frozenset[str] = frozenset((CONNECTION_LOST, GIBBERISH, INVALID))
 
 
-def exit_queue() -> SimpleQueue[tuple[Sequence, str, bool, bool] | None]:
-    queue: SimpleQueue[tuple[Sequence, str, bool, bool] | None] = SimpleQueue()
+def exit_queue() -> SimpleQueue[tuple[Sequence, str, bool, bool, bool] | None]:
+    queue: SimpleQueue[tuple[Sequence, str, bool, bool, bool] | None] = SimpleQueue()
     for _ in range(10):  # just 2 should be enough!
         queue.put(None)
     return queue
@@ -217,8 +217,9 @@ class SocketProtocol:
         self.error: ExitCode = ExitCode.OK
         self._process_packet_cb: Callable[[Any, Packet], None] = process_packet_cb
         self.make_chunk_header: Callable[[str | int, int, int, int, int], bytes] = self.make_xpra_header
-        self.make_frame_header: Callable[[str | int, list[SizedBuffer]], SizedBuffer] = self.noframe_header
-        self._write_queue: Queue[tuple[Sequence, str, bool, bool] | None] = Queue(1)
+        self.make_frame_header: Callable[[str | int, list[SizedBuffer], bool], SizedBuffer] = self.noframe_header
+        # queued write items: (buffers, packet_type, synchronous, more, is_substream)
+        self._write_queue: Queue[tuple[Sequence, str, bool, bool, bool] | None] = Queue(1)
         self._pre_read: list[SizedBuffer] = []
         self._get_packet_cb: Callable[[], tuple[Packet, bool, bool]] = get_packet_cb
         # counters:
@@ -342,7 +343,8 @@ class SocketProtocol:
         return bool(self.cipher_out_name) or self._conn.socktype in ("ssl", "wss", "ssh", "quic", "wsl")
 
     def wait_for_io_threads_exit(self, timeout=None) -> bool:
-        io_threads = (self._write_thread, self._read_parser_thread, self._write_format_thread)
+        io_threads = (self._write_thread, self._read_parser_thread, self._write_format_thread,
+                      self._substream_parse_thread)
         current = current_thread()
         for t in io_threads:
             if t and t != current and t.is_alive():
@@ -486,6 +488,7 @@ class SocketProtocol:
             self._write_thread,
             self._read_parser_thread,
             self._write_format_thread,
+            self._substream_parse_thread,
         ) if x is not None)
 
     def can_receive_datagrams(self) -> bool:
@@ -699,8 +702,13 @@ class SocketProtocol:
                 else:
                     items.append(header)
                     items.append(payload)
-        # WebSocket header may be added here:
-        if frame_header := self.make_frame_header(packet_type, items):  # pylint: disable=assignment-from-none
+        # decide substream routing once, here on the format thread:
+        # the decision is carried with the queued buffers so the write thread
+        # cannot re-evaluate it (and disagree with the framing) after the
+        # substream allocation completes on the asyncio thread
+        is_substream = self.is_substream_packet(packet_type)
+        # WebSocket header may be added here (skipped for substream packets):
+        if frame_header := self.make_frame_header(packet_type, items, is_substream):  # pylint: disable=assignment-from-none
             item0 = items[0]
             if len(item0) < PACKET_JOIN_SIZE:
                 if not isinstance(item0, bytes):
@@ -708,7 +716,14 @@ class SocketProtocol:
                 items[0] = frame_header + item0
             else:
                 items.insert(0, frame_header)
-        self.raw_write(items, packet_type, synchronous, more)
+        self.raw_write(items, packet_type, synchronous, more, is_substream)
+
+    def is_substream_packet(self, packet_type: str | int) -> bool:
+        """ True when this packet must be written raw to a dedicated QUIC substream """
+        cb = getattr(self._conn, "is_substream_packet", None)
+        if not cb or not packet_type or not isinstance(packet_type, str):
+            return False
+        return bool(cb(packet_type))
 
     @staticmethod
     def make_xpra_header(_packet_type: str | int,
@@ -716,7 +731,7 @@ class SocketProtocol:
         return pack_header(proto_flags, level, index, payload_size)
 
     @staticmethod
-    def noframe_header(_packet_type: str | int, _items) -> bytes:
+    def noframe_header(_packet_type: str | int, _items, _is_substream: bool = False) -> bytes:
         return b""
 
     def start_write_thread(self) -> None:
@@ -724,12 +739,13 @@ class SocketProtocol:
             assert not self._write_thread, "write thread already started"
             self._write_thread = start_thread(self._write_thread_loop, "write", daemon=True)
 
-    def raw_write(self, items: Sequence, packet_type="", synchronous=True, more=False) -> None:
+    def raw_write(self, items: Sequence, packet_type="", synchronous=True, more=False,
+                  is_substream=False) -> None:
         """ Warning: this bypasses the compression and packet encoder! """
         if self._write_thread is None:
             log("raw_write for %s, starting write thread", packet_type)
             self.start_write_thread()
-        self._write_queue.put((items, packet_type, synchronous, more))
+        self._write_queue.put((items, packet_type, synchronous, more, is_substream))
 
     def enable_default_encoder(self) -> None:
         opts = packet_encoding.get_enabled_encoders()
@@ -969,7 +985,8 @@ class SocketProtocol:
             return False
         return self.write_items(*items)
 
-    def write_items(self, buf_data, packet_type: str = "", synchronous: bool = True, more: bool = False) -> bool:
+    def write_items(self, buf_data, packet_type: str = "", synchronous: bool = True, more: bool = False,
+                    is_substream: bool = False) -> bool:
         conn = self._conn
         if not conn:
             return False
@@ -983,7 +1000,7 @@ class SocketProtocol:
             if not self._closed:
                 raise
         try:
-            self.write_buffers(buf_data, packet_type, synchronous)
+            self.write_buffers(buf_data, packet_type, synchronous, is_substream)
         except TypeError:
             log("%s%s", self.write_buffers, (buf_data, packet_type, synchronous), exc_info=True)
             log.error(f"Error writing {packet_type!r} packet to {conn!r}")
@@ -999,7 +1016,8 @@ class SocketProtocol:
                 raise
         return True
 
-    def write_buffers(self, buf_data, packet_type: str, _synchronous: bool) -> None:
+    def write_buffers(self, buf_data, packet_type: str, _synchronous: bool,
+                      is_substream: bool = False) -> None:
         con = self._conn
         if not con:
             return
@@ -1009,7 +1027,13 @@ class SocketProtocol:
             buf_data = (b"".join(memoryview_to_bytes(buf) for buf in buf_data), )
         for buf in buf_data:
             while buf and not self._closed:
-                written = con.write(buf, packet_type)
+                if is_substream:
+                    # raw buffer on the dedicated QUIC substream,
+                    # the framing decision was made when this packet was queued
+                    # and must not be re-evaluated here:
+                    written = con.write_substream(buf)
+                else:
+                    written = con.write(buf, packet_type)
                 # example test code, for sending small chunks very slowly:
                 # written = con.write(buf[:1024])
                 # import time
@@ -1185,9 +1209,15 @@ class SocketProtocol:
             self.start_substream_parse_thread()
         self._substream_read_queue.put((stream_id, data))
 
+    def drop_substream_state(self, stream_id: int) -> None:
+        """ the peer reset this substream: the parse thread can forget its state """
+        self._substream_read_queue.put((stream_id, None))
+
     def start_substream_parse_thread(self) -> None:
         with self._threading_lock:
-            if self._substream_parse_thread:
+            # re-check under the lock: the protocol may have been closed
+            # while we were waiting for it
+            if self._closed or self._substream_parse_thread:
                 return
             self._substream_parse_thread = start_thread(self._substream_parse_loop, "substream-parse", daemon=True)
 
@@ -1218,17 +1248,30 @@ class SocketProtocol:
                 eventlog("substream parse thread: empty marker, exiting")
                 return
             stream_id, data = entry
+            if data is None:
+                # the peer reset this substream: forget its parse state
+                streams.pop(stream_id, None)
+                continue
             state = streams.get(stream_id)
             if state is None:
                 state = streams[stream_id] = SubstreamParseState()
             state.pending += data
-            while self.parse_substream_record(state):
-                pass
+            while True:
+                parsed = self.parse_substream_record(state)
+                if parsed is None:
+                    # fatal protocol error on this substream: the invalid
+                    # packet path already scheduled the hangup, stop parsing
+                    return
+                if not parsed:
+                    break
 
-    def parse_substream_record(self, state: SubstreamParseState) -> bool:
+    def parse_substream_record(self, state: SubstreamParseState) -> bool | None:
         """
         Parse one complete record from a substream reassembly buffer.
-        Returns False when more data is needed (or the record was invalid).
+        True: a record was parsed and processed.
+        False: more data is needed.
+        None: fatal protocol error, the parse loop must exit
+        (the invalid packet path has already been notified).
         """
         pending = state.pending
         if len(pending) < HEADER_SIZE:
@@ -1237,18 +1280,20 @@ class SocketProtocol:
         if header[0] != PACKET_HEADER_CHAR:
             self.invalid_header(self, header, f"invalid packet header byte {hex(header[0])}")
             pending.clear()
-            return False
+            return None
         info = self.parse_packet_header(header)
         if info is None:
             pending.clear()
-            return False
+            return None
         size = HEADER_SIZE + info.payload_size
         if len(pending) < size:
             # incomplete record, wait for the rest to arrive
             return False
         payload = bytes(pending[HEADER_SIZE:size])
         del pending[:size]
-        return self.process_payload(state.receive_state, info, payload)
+        if not self.process_payload(state.receive_state, info, payload):
+            return None
+        return True
 
     def process_datagram(self, record: SizedBuffer) -> None:
         """
@@ -1662,6 +1707,7 @@ class SocketProtocol:
         self._write_thread = None
         self._read_parser_thread = None
         self._write_format_thread = None
+        self._substream_parse_thread = None
         self._process_packet_cb = noop
         self._compress = noop
         self._write_lock = None

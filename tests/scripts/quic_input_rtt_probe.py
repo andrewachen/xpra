@@ -197,10 +197,6 @@ def run_worker(url: str, args) -> None:
             self.quit(0)
             return False
 
-    def _wall_time() -> float:
-        import time
-        return time.time()
-
     print(f"connecting to {url} (substreams={substreams})...")
     app = TimingClient(opts)
     display_desc = do_pick_display(opts, [url])

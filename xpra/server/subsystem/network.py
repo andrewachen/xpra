@@ -30,7 +30,7 @@ from xpra.net.bytestreams import (
 if TYPE_CHECKING:
     # imported lazily at runtime (pulls in `ssl`); only needed here for type hints:
     from xpra.net.tls.connection import SSLSocketConnection
-from xpra.net.net_util import get_all_ips
+from xpra.net.net_util import get_all_ips, quic_substreams_available
 from xpra.net.protocol.factory import get_server_protocol_class
 from xpra.net.protocol.socket_handler import SocketProtocol
 from xpra.server import network_util
@@ -1102,11 +1102,13 @@ class NetworkServer(StubSubsystem):
         netlog("accept_protocol(%s, %s)", proto, c)
         self.accept_connection(proto)
         proto.parse_remote_caps(c)
-        # client->server QUIC substreams: enable interception when the client
-        # advertises them. We advertised `quic.substreams` in our own hello,
-        # which is what made the client allocate substreams in the first place:
+        # client->server QUIC substreams: enable interception only when BOTH
+        # directions advertised the capability (our own hello advertised it
+        # when `quic_substreams_available()`, the client's hello via the caps),
+        # and the connection object supports it:
         conn = getattr(proto, "_conn", None)
-        if c.boolget("quic.substreams") and hasattr(conn, "enable_substreams"):
+        if quic_substreams_available() and c.boolget("quic.substreams") \
+                and hasattr(conn, "enable_substreams"):
             conn.enable_substreams()
 
     def accept_connection(self, proto: SocketProtocol) -> None:

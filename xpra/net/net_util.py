@@ -417,13 +417,20 @@ def get_network_caps(full_info: int = 1) -> dict[str, Any]:
     }
     caps.update(get_compression_caps(full_info))
     caps.update(get_packet_encoding_caps(full_info))
-    try:
-        from xpra.net.quic.client import CLIENT_SUBSTREAM_PACKET_TYPES
-        if CLIENT_SUBSTREAM_PACKET_TYPES:
-            caps["quic.substreams"] = True
-    except ImportError:
-        pass
+    if quic_substreams_available():
+        caps["quic.substreams"] = True
     return caps
+
+
+def quic_substreams_available() -> bool:
+    """
+    True when this process can support QUIC input substreams.
+    Deliberately does NOT import xpra.net.quic.client: that would pull in
+    aioquic and reconfigure its logger as a side effect, in processes which
+    never use QUIC.
+    """
+    from importlib.util import find_spec
+    return find_spec("aioquic") is not None
 
 
 def get_paramiko_info() -> dict[str, Sequence[int]]:

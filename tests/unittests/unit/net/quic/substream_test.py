@@ -25,7 +25,8 @@ from unittest.mock import MagicMock, call, patch
 from xpra.net import compression, packet_encoding
 from xpra.net.common import Packet
 from xpra.net.protocol.header import pack_header
-from xpra.net.websockets.header import encode_hybi_header
+from xpra.net.protocol.socket_handler import PACKET_JOIN_SIZE
+from xpra.net.websockets.header import decode_hybi, encode_hybi_header
 from xpra.net.websockets.common import OPCODE
 from xpra.util.str_fn import memoryview_to_bytes
 
@@ -38,6 +39,7 @@ except ImportError:
 
 if HAVE_AIOQUIC:
     from aioquic.h3.connection import H3_ALPN
+    from aioquic.h3.events import HeadersReceived
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.connection import QuicConnection
     from aioquic.quic.events import ProtocolNegotiated, StreamDataReceived, StreamReset, StopSendingReceived
@@ -128,9 +130,9 @@ class ClientSubstreamTest(unittest.TestCase):
     def test_no_substreams_before_enable(self):
         wsc, _conn = self.make_client_connection()
         # before the server hello enables them, everything rides the main stream:
-        for packet_type in ("keyboard-event", "keyboard-config", "pointer-motion", "pointer-button"):
+        for packet_type in ("keyboard-event", "keyboard-config", "pointer-motion",
+                            "pointer-button", "window-focus"):
             with self.subTest(packet_type=packet_type):
-                assert wsc.get_packet_stream_id(packet_type) == wsc.stream_id
                 assert not wsc.is_substream_packet(packet_type)
 
     def test_enable_allocates_one_shared_input_stream(self):
@@ -141,29 +143,67 @@ class ClientSubstreamTest(unittest.TestCase):
         # all causally related input shares ONE ordered substream
         # (QUIC only preserves order within a stream):
         # these are the packet types the client actually sends:
-        for packet_type in ("keyboard-event", "keyboard-config", "pointer-motion", "pointer-button"):
+        for packet_type in ("keyboard-event", "keyboard-config", "pointer-motion",
+                            "pointer-button", "window-focus"):
             with self.subTest(packet_type=packet_type):
-                assert wsc.get_packet_stream_id(packet_type) == 8
                 assert wsc.is_substream_packet(packet_type)
         # everything else stays on the main stream:
-        for packet_type in ("ping", "hello", "draw", "sound-data"):
+        for packet_type in ("ping", "hello", "draw", "sound-data", "window-map", "window-ack"):
             with self.subTest(packet_type=packet_type):
-                assert wsc.get_packet_stream_id(packet_type) == wsc.stream_id
                 assert not wsc.is_substream_packet(packet_type)
         # the type header went out as the first bytes on the substream:
         assert call(8, INPUT_STREAM_HEADER) in conn.quic_connection.send_stream_data.call_args_list
 
-    def test_stream_write_routes_raw_records(self):
+    def test_enable_substreams_is_idempotent(self):
+        wsc, conn = self.make_client_connection()
+        with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
+            wsc.enable_substreams()
+            wsc.enable_substreams()
+        # a second call (scheduled but not run yet, or already done)
+        # must not allocate a second substream:
+        assert conn.quic_connection.get_next_available_stream_id.call_count == 1
+        assert data_sent_on(conn.quic_connection, 8) == [INPUT_STREAM_HEADER]
+
+    def test_write_substream_routes_raw_records(self):
         wsc, conn = self.make_client_connection()
         with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
             wsc.enable_substreams()
         encoder = packet_encoding.get_encoder(packet_encoding.get_enabled_encoders()[0])
         record = make_record(encoder, Packet("keyboard-event", 0, "A", True, {"keyval": 65, "string": "A"}))
         with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
-            assert wsc.stream_write(record, "keyboard-event") == len(record)
+            assert wsc.write_substream(record, "keyboard-event") == len(record)
         # the raw record went to the substream, the main stream got nothing:
         assert data_sent_on(conn.quic_connection, 8) == [INPUT_STREAM_HEADER, record]
         conn.send_data.assert_not_called()
+
+    def test_write_substream_without_allocation_drops(self):
+        wsc, conn = self.make_client_connection()
+        encoder = packet_encoding.get_encoder(packet_encoding.get_enabled_encoders()[0])
+        record = make_record(encoder, Packet("keyboard-event", 0, "A", True, {}))
+        # no substream allocated: the buffer must be dropped, never written
+        # unframed to the main stream:
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            assert wsc.write_substream(record, "keyboard-event") == len(record)
+        conn.quic_connection.send_stream_data.assert_not_called()
+        conn.send_data.assert_not_called()
+
+    def test_write_is_main_stream_only(self):
+        # the plain write path must never re-evaluate substream routing:
+        # after the flip, a buffer handed to write() by the protocol's write
+        # thread (queued before the flip, WS-framed) must stay on the main
+        # stream, otherwise the server sees gibberish on the substream
+        wsc, conn = self.make_client_connection()
+        with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
+            wsc.enable_substreams()
+        wsc.flush_writes()
+        encoder = packet_encoding.get_encoder(packet_encoding.get_enabled_encoders()[0])
+        record = make_record(encoder, Packet("keyboard-event", 0, "A", True, {}))
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            assert wsc.write(record, "keyboard-event") == len(record)
+        # the substream got nothing but the type header, the record went to
+        # the main stream via the HTTP/3 layer:
+        assert data_sent_on(conn.quic_connection, 8) == [INPUT_STREAM_HEADER]
+        assert conn.send_data.call_args.kwargs.get("stream_id") == wsc.stream_id
 
     def test_stream_write_main_stream_for_other_packets(self):
         wsc, conn = self.make_client_connection()
@@ -193,22 +233,152 @@ class ClientSubstreamTest(unittest.TestCase):
 class WebsocketFramingTest(unittest.TestCase):
     """ the explicit per-stream send flag replaces the 0x82 byte heuristic """
 
-    def test_substream_packets_skip_ws_framing(self):
+    @staticmethod
+    def make_protocol(ws_mask=False):
         from xpra.net.websockets.protocol import WebSocketProtocol
         proto = WebSocketProtocol(MagicMock(), MagicMock())
-        proto.ws_mask = False
+        proto.ws_mask = ws_mask
+        return proto
+
+    def test_substream_packets_skip_ws_framing(self):
+        proto = self.make_protocol()
         items = [b"payload"]
         # a connection without substreams (or a plain tcp websocket) keeps
         # the websocket binary frame header for every packet:
-        proto._conn.is_substream_packet = lambda packet_type: False
-        header = proto.make_frame_header("ping", items)
+        header = proto.make_frame_header("ping", items, False)
         assert header[:1] == bytes((0x80 | OPCODE.BINARY, ))
-        # once the connection routes a packet type to a substream,
+        # once the format thread routes a packet type to a substream,
         # the payload must be a raw xpra record:
-        proto._conn.is_substream_packet = lambda packet_type: packet_type.startswith("keyboard")
-        assert proto.make_frame_header("keyboard-event", items) == b""
+        assert proto.make_frame_header("keyboard-event", items, True) == b""
         # other packet types keep their websocket framing:
-        assert proto.make_frame_header("ping", items)[:1] == bytes((0x80 | OPCODE.BINARY, ))
+        assert proto.make_frame_header("ping", items, False)[:1] == bytes((0x80 | OPCODE.BINARY, ))
+
+    def test_masked_substream_packets_skip_ws_framing(self):
+        # with ws_mask enabled, masking rotates over the concatenated payload:
+        # substream packets must skip BOTH the header and the masking
+        proto = self.make_protocol(ws_mask=True)
+        items = [b"payload"]
+        assert proto.make_frame_header("keyboard-event", items, True) == b""
+        # the items must not have been masked in place:
+        assert items == [b"payload"]
+        header = proto.make_frame_header("ping", items, False)
+        assert header[:1] == bytes((0x80 | OPCODE.BINARY, ))
+        assert items != [b"payload"]  # masked now
+
+
+@unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
+class ClientResetTest(unittest.TestCase):
+    """ the client consumes events on its own substreams and falls back to the main stream """
+
+    def test_own_substream_events_intercepted(self):
+        async def scenario():
+            from xpra.net.quic.client import WebSocketClient
+            config = QuicConfiguration(is_client=True, alpn_protocols=list(H3_ALPN))
+            quic = QuicConnection(configuration=config)
+            # initialize the connection state so transmit()/get_timer() work offline:
+            quic.connect(("127.0.0.1", 14500), now=0)
+            client = WebSocketClient(quic)
+            # no network transport in the test: stub the packet flush out
+            client.transmit = lambda: None
+            wsc = client.open("localhost", 14500, "/")
+            with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
+                wsc.enable_substreams()
+            sid = next(iter(wsc._substream_ids))
+            assert client._substream_map.get(sid) is wsc
+            # data on our own substream is consumed, H3 never sees it:
+            with patch.object(client._http, "handle_event") as handle_event:
+                client.quic_event_received(StreamDataReceived(stream_id=sid, data=b"junk", end_stream=False))
+                handle_event.assert_not_called()
+            # reset: consumed, registration dropped, routing falls back to
+            # the main stream, and the paired stop-sending is swallowed too:
+            with patch.object(client._http, "handle_event") as handle_event:
+                client.quic_event_received(StreamReset(stream_id=sid, error_code=3))
+                client.quic_event_received(StopSendingReceived(stream_id=sid, error_code=0))
+                handle_event.assert_not_called()
+            assert sid not in client._substream_map
+            assert sid in client._substream_closed
+            assert not wsc._use_substreams
+            assert sid not in wsc._substream_ids
+            assert not wsc.is_substream_packet("keyboard-event")
+        asyncio.run(scenario())
+
+
+@unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
+class FramingRoutingTest(unittest.TestCase):
+    """ the routing decision is made once on the format thread and carried
+    with the queued buffers: framing and stream can never disagree """
+
+    @classmethod
+    def setUpClass(cls):
+        unittest.TestCase.setUpClass()
+        packet_encoding.init_all()
+        compression.init_all()
+
+    def make_protocol(self, next_stream_id=8):
+        from xpra.net.quic.client import ClientWebSocketConnection
+        from xpra.net.websockets.protocol import WebSocketProtocol
+        conn = MagicMock()
+        conn.quic_connection.get_next_available_stream_id.return_value = next_stream_id
+        wsc = ClientWebSocketConnection(conn, 0, lambda: None, "localhost", 14500)
+        proto = WebSocketProtocol(wsc, MagicMock())
+        proto.enable_default_encoder()
+        return proto, wsc, conn, proto._encoder
+
+    def queue_packet(self, proto, packet_type, payload):
+        captured = []
+
+        def capture(items, capture_packet_type="", synchronous=True, more=False, is_substream=False):
+            captured.append((items, capture_packet_type, is_substream))
+        with patch.object(proto, "raw_write", capture):
+            with proto._write_lock:
+                proto._add_chunks_to_queue(packet_type, [(0, 0, 0, payload)], True, False)
+        assert captured, "nothing queued"
+        return captured[0]
+
+    @staticmethod
+    def joined(items):
+        return b"".join(memoryview_to_bytes(i) for i in items)
+
+    def test_multi_buffer_packet_stays_main_stream_across_the_flip(self):
+        proto, wsc, conn, encoder = self.make_protocol()
+        # a big input packet: the format thread splits it into several buffers:
+        payload = make_record(encoder, Packet("keyboard-config", "K", b"\x01" * (PACKET_JOIN_SIZE + 64)))
+        items, ptype, is_substream = self.queue_packet(proto, "keyboard-config", payload)
+        assert len(items) == 2, len(items)
+        assert is_substream is False
+        parsed = decode_hybi(self.joined(items))
+        assert parsed is not None and parsed[0] == OPCODE.BINARY, parsed
+        # NOW the allocation completes on the asyncio thread:
+        with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
+            wsc.enable_substreams()
+        assert wsc.is_substream_packet("keyboard-config")
+        # the write thread runs the queued buffers: the packet must stay
+        # whole on the main stream, WS-framed, and never touch the substream:
+        wsc.flush_writes()
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            proto.write_items(items, ptype, True, False, is_substream)
+        assert data_sent_on(conn.quic_connection, 8) == [INPUT_STREAM_HEADER]
+        assert conn.send_data.call_count == 2, conn.send_data.call_args_list
+        assert all(c.kwargs.get("stream_id") == 0 for c in conn.send_data.call_args_list)
+
+    def test_multi_buffer_packet_raw_on_substream(self):
+        proto, wsc, conn, encoder = self.make_protocol()
+        with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
+            wsc.enable_substreams()
+        payload = make_record(encoder, Packet("keyboard-event", 0, b"\x02" * (PACKET_JOIN_SIZE + 64)))
+        items, ptype, is_substream = self.queue_packet(proto, "keyboard-event", payload)
+        assert len(items) == 2, len(items)
+        assert is_substream is True
+        # no websocket framing anywhere:
+        assert not self.joined(items).startswith(b"\x82")
+        wsc.flush_writes()
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            proto.write_items(items, ptype, True, False, is_substream)
+        # every buffer went raw to the substream, in order:
+        assert data_sent_on(conn.quic_connection, 8) == [INPUT_STREAM_HEADER] + [
+            memoryview_to_bytes(i) for i in items
+        ]
+        conn.send_data.assert_not_called()
 
 
 @unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
@@ -325,23 +495,46 @@ class ServerDemuxTest(unittest.TestCase):
                 assert handle_event.call_count == 2
         asyncio.run(scenario())
 
-    def test_webtransport_stream_untouched(self):
+    def test_h3_connect_request_stream_untouched(self):
         async def scenario():
+            from aioquic.h3.connection import FrameType, encode_frame
+            import pylsqpack
             protocol = self.build()
             received = []
             self.enable(protocol, received)
-            # a stream already managed by the HTTP/3 layer
-            # (a WebTransport session or HTTP request):
-            handler = MagicMock()
-            protocol._handlers[4] = handler
+            # a real HTTP/3 HEADERS-only CONNECT request (a WebTransport
+            # session opener) on a stream the demux has never seen:
+            encoder = pylsqpack.Encoder()
+            _, block = encoder.encode(12, [
+                (b":method", b"CONNECT"),
+                (b":scheme", b"https"),
+                (b":path", b"/"),
+                (b":authority", b"localhost:14500"),
+                (b":protocol", b"webtransport"),
+            ])
+            assert _ == b""  # literal encoding, no decoder-stream updates needed
+            frame = encode_frame(FrameType.HEADERS, block)
+            http_events: list = []
+            protocol.http_event_received = http_events.append
+            # this offline QUIC connection cannot send (no handshake ran):
+            # H3 would treat the request stream as already ended by the
+            # client and reject it instead of decoding it
+            with patch.object(protocol.quic_connection, "can_send_stream_data", lambda stream_id: True):
+                protocol.quic_event_received(StreamDataReceived(
+                    stream_id=12, data=frame, end_stream=False))
+            # the demux must not consume or buffer it: H3 handles the stream
+            assert received == [], received
+            headers = [e for e in http_events if isinstance(e, HeadersReceived)]
+            assert len(headers) == 1, http_events
+            assert dict(headers[0].headers)[b":method"] == b"CONNECT"
+            assert 12 not in protocol._substream_handlers
+            assert 12 not in protocol._pending_substreams
+            # ... and the stream is now managed by H3, later frames too:
             with patch.object(protocol._http, "handle_event", wraps=protocol._http.handle_event) as handle_event:
                 protocol.quic_event_received(StreamDataReceived(
-                    stream_id=4, data=b"webtransport payload", end_stream=False))
-                # the demux must not consume or buffer it: H3 handles it
-                assert received == [], received
+                    stream_id=12, data=encode_frame(FrameType.DATA, b"wt payload"), end_stream=False))
                 assert handle_event.call_count == 1
-                assert handle_event.call_args.args[0].data == b"webtransport payload"
-            assert 4 not in protocol._substream_handlers
+            assert 12 not in protocol._substream_handlers
         asyncio.run(scenario())
 
     def test_reset_on_registered_substream(self):
@@ -371,7 +564,67 @@ class ServerDemuxTest(unittest.TestCase):
                 stream_id=4, data=INPUT_STREAM_HEADER + b"abc", end_stream=False))
             with patch.object(protocol._http, "handle_event") as handle_event:
                 protocol.quic_event_received(StopSendingReceived(stream_id=4, error_code=0))
+            # stop-sending only stops our (unused) sending direction:
+            # it must not reach the HTTP/3 layer and must keep the handler,
+            # so later data on this stream is still routed here
             handle_event.assert_not_called()
+            assert 4 in protocol._substream_handlers
+            protocol.quic_event_received(StreamDataReceived(stream_id=4, data=b"def", end_stream=False))
+            assert received == [(4, b"abc"), (4, b"def")], received
+        asyncio.run(scenario())
+
+    def test_stop_sending_then_data_does_not_reenter_probe(self):
+        async def scenario():
+            protocol = self.build()
+            received = []
+            self.enable(protocol, received)
+            protocol.quic_event_received(StreamDataReceived(
+                stream_id=4, data=INPUT_STREAM_HEADER + b"abc", end_stream=False))
+            assert 4 in protocol._substream_handlers
+            with patch.object(protocol._http, "handle_event") as handle_event:
+                # the peer sends stop-sending, then keeps sending data:
+                protocol.quic_event_received(StopSendingReceived(stream_id=4, error_code=0))
+                protocol.quic_event_received(StreamDataReceived(stream_id=4, data=b"def", end_stream=False))
+                # the data must be routed to the handler, NOT re-probed and
+                # replayed to the HTTP/3 layer (which would kill the connection
+                # with a ProtocolError on this unknown stream):
+                handle_event.assert_not_called()
+            assert received == [(4, b"abc"), (4, b"def")], received
+        asyncio.run(scenario())
+
+    def test_reset_then_stop_sending_both_swallowed(self):
+        async def scenario():
+            protocol = self.build()
+            received = []
+            self.enable(protocol, received)
+            protocol.quic_event_received(StreamDataReceived(
+                stream_id=4, data=INPUT_STREAM_HEADER + b"abc", end_stream=False))
+            with patch.object(protocol._http, "handle_event") as handle_event:
+                protocol.quic_event_received(StreamReset(stream_id=4, error_code=3))
+                # the stop-sending paired with the reset must be swallowed:
+                # the HTTP/3 layer knows nothing about this stream
+                protocol.quic_event_received(StopSendingReceived(stream_id=4, error_code=0))
+                handle_event.assert_not_called()
+            assert 4 not in protocol._substream_handlers
+            assert 4 in protocol._substream_closed
+            assert received == [(4, b"abc")], received
+        asyncio.run(scenario())
+
+    def test_stop_sending_on_pending_stream_preserves_bytes(self):
+        async def scenario():
+            protocol = self.build()
+            received = []
+            self.enable(protocol, received)
+            # a probe is buffering a possible header prefix:
+            protocol.quic_event_received(StreamDataReceived(stream_id=8, data=b"xp", end_stream=False))
+            assert protocol._pending_substreams.get(8) == b"xp"
+            # stop-sending does not abort the probe: the buffered bytes stay
+            protocol.quic_event_received(StopSendingReceived(stream_id=8, error_code=0))
+            assert protocol._pending_substreams.get(8) == b"xp"
+            # and the probe continues:
+            protocol.quic_event_received(StreamDataReceived(
+                stream_id=8, data=b"ra:input\npayload", end_stream=False))
+            assert received == [(8, b"payload")], received
         asyncio.run(scenario())
 
     def test_reset_on_unregistered_stream_reaches_h3(self):
@@ -433,6 +686,79 @@ class ServerDemuxTest(unittest.TestCase):
                 assert 8 in protocol._substream_passthrough
         asyncio.run(scenario())
 
+    def test_oversized_header_in_single_chunk_is_passthrough(self):
+        async def scenario():
+            protocol = self.build()
+            received = []
+            self.enable(protocol, received)
+            with patch.object(protocol._http, "handle_event", wraps=protocol._http.handle_event) as handle_event:
+                # a single chunk whose newline lands beyond the header cap:
+                data = b"xpra:" + b"x" * 40 + b"\npayload"
+                protocol.quic_event_received(StreamDataReceived(
+                    stream_id=8, data=data, end_stream=False))
+                assert received == []
+                assert handle_event.call_count == 1
+                assert handle_event.call_args.args[0].data == data
+                assert 8 in protocol._substream_passthrough
+        asyncio.run(scenario())
+
+    def test_header_completed_past_cap_across_chunks_is_passthrough(self):
+        async def scenario():
+            protocol = self.build()
+            received = []
+            self.enable(protocol, received)
+            # accumulate a prefix that is still within the cap
+            # (31 bytes without a newline can still complete a 32-byte header):
+            protocol.quic_event_received(StreamDataReceived(
+                stream_id=8, data=b"xpra:" + b"x" * 26, end_stream=False))
+            assert protocol._pending_substreams.get(8) == b"xpra:" + b"x" * 26
+            with patch.object(protocol._http, "handle_event", wraps=protocol._http.handle_event) as handle_event:
+                # the newline only arrives past the cap:
+                data = b"x" * 13 + b"\npayload"
+                protocol.quic_event_received(StreamDataReceived(
+                    stream_id=8, data=data, end_stream=False))
+                assert received == []
+                assert handle_event.call_count == 1
+                assert handle_event.call_args.args[0].data == b"xpra:" + b"x" * 26 + data
+                assert 8 in protocol._substream_passthrough
+        asyncio.run(scenario())
+
+    def test_interception_disabled_streams_pass_through(self):
+        async def scenario():
+            protocol = self.build()
+            # no enable(): nothing negotiated, no target registered
+            assert protocol._substream_target is None
+            with patch.object(protocol._http, "handle_event", wraps=protocol._http.handle_event) as handle_event:
+                # an "xpra:input\n" stream must NOT be claimed, it is plain
+                # HTTP/3 data as far as this connection is concerned:
+                data = INPUT_STREAM_HEADER + b"payload"
+                protocol.quic_event_received(StreamDataReceived(stream_id=4, data=data, end_stream=False))
+                assert handle_event.call_count == 1
+                assert handle_event.call_args.args[0].data == data
+                assert 4 not in protocol._substream_handlers
+                assert 4 not in protocol._pending_substreams
+        asyncio.run(scenario())
+
+    def test_multiple_handlers_route_to_negotiated_owner(self):
+        async def scenario():
+            from xpra.net.quic.websocket import ServerWebSocketConnection
+            protocol = self.build()
+            received_a: list = []
+            received_b: list = []
+            # two websocket handlers on the same QUIC connection, only the
+            # second one negotiated substreams (the xpra session owner):
+            wsc_a = ServerWebSocketConnection(protocol._http, {}, 0, protocol.transmit)
+            wsc_b = ServerWebSocketConnection(protocol._http, {}, 0, protocol.transmit,
+                                              substream_target_cb=protocol.enable_substream_interception)
+            wsc_b.enable_substreams()
+            wsc_a._raw_read_cb = lambda data, sid: received_a.append((sid, data))
+            wsc_b._raw_read_cb = lambda data, sid: received_b.append((sid, data))
+            protocol.quic_event_received(StreamDataReceived(
+                stream_id=4, data=INPUT_STREAM_HEADER + b"payload", end_stream=False))
+            assert received_a == [], received_a
+            assert received_b == [(4, b"payload")], received_b
+        asyncio.run(scenario())
+
     def test_interleaved_records_full_parser_path(self):
         async def scenario():
             from xpra.net.websockets.protocol import WebSocketProtocol
@@ -442,14 +768,7 @@ class ServerDemuxTest(unittest.TestCase):
             proto = WebSocketProtocol(wsc, lambda p, packet: received.append(packet))
             proto.enable_default_encoder()
             proto.enable_default_compressor()
-
             encoder = proto._encoder
-
-            def records(packet):
-                out = []
-                for flags, index, level, data in proto.encode(packet):
-                    out.append(pack_header(flags, level, index, len(data)) + memoryview_to_bytes(data))
-                return out
 
             # main stream: three pings, one of them fragmented across two WS frames:
             main_records = [make_record(encoder, Packet("ping", i)) for i in (1, 2, 3)]
@@ -460,34 +779,44 @@ class ServerDemuxTest(unittest.TestCase):
             for frame in frames:
                 wsc.read_queue.put(frame)
             wsc.read_queue.put(b"")  # eof marker for the main parse thread
-
-            # substream 4: key packets, one record split mid-record, one chunked:
-            key_records = [make_record(encoder, Packet("keyboard-event", i, "A", True, {})) for i in range(2)]
-            raw_record, key_main = make_chunked_records(
-                encoder, Packet("keyboard-event", "", 3), 1, b"\x01" * 32)
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=4, data=INPUT_STREAM_HEADER + key_records[0][:5], end_stream=False))
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=4, data=key_records[0][5:] + key_records[1], end_stream=False))
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=4, data=raw_record, end_stream=False))
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=4, data=key_main, end_stream=False))
-
-            # substream 8: pointer packets, header split mid-header:
-            pointer_records = [make_record(encoder, Packet("pointer-position", i, i + 1)) for i in range(3)]
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=8, data=b"xpra:in", end_stream=False))
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=8, data=b"put\n" + pointer_records[0], end_stream=False))
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=8, data=pointer_records[1], end_stream=False))
-            protocol.quic_event_received(StreamDataReceived(
-                stream_id=8, data=pointer_records[2], end_stream=False))
-
-            expected = 3 + 2 + 1 + 3
             parse_thread = Thread(target=proto._read_parse_thread_loop, daemon=True)
             parse_thread.start()
+
+            # substream 4: key packets, one record split mid-record, one
+            # chunked, and a focus change ordered after the keys:
+            key_records = [make_record(encoder, Packet("keyboard-event", i, "A", True, {})) for i in range(2)]
+            focus_record = make_record(encoder, Packet("window-focus", 1, ()))
+            raw_record, key_main = make_chunked_records(
+                encoder, Packet("keyboard-event", "", 3), 1, b"\x01" * 32)
+            # substream 8: pointer packets, header split mid-header:
+            pointer_records = [make_record(encoder, Packet("pointer-position", i, i + 1)) for i in range(3)]
+
+            # feed the two substreams strictly interleaved: QUIC preserves
+            # order within a stream only, the parser must keep per-stream
+            # sequence despite chunks from stream 8 landing between the
+            # chunks of stream 4:
+            chunks4 = [
+                INPUT_STREAM_HEADER + key_records[0][:5],
+                key_records[0][5:] + key_records[1],
+                raw_record,
+                key_main,
+                focus_record,
+            ]
+            chunks8 = [
+                b"xpra:in",
+                b"put\n" + pointer_records[0],
+                pointer_records[1],
+                pointer_records[2],
+            ]
+            for i in range(max(len(chunks4), len(chunks8))):
+                if i < len(chunks4):
+                    protocol.quic_event_received(StreamDataReceived(
+                        stream_id=4, data=chunks4[i], end_stream=False))
+                if i < len(chunks8):
+                    protocol.quic_event_received(StreamDataReceived(
+                        stream_id=8, data=chunks8[i], end_stream=False))
+
+            expected = 3 + 2 + 1 + 1 + 3
             deadline = monotonic() + 10
             while len(received) < expected and monotonic() < deadline:
                 sleep(0.05)
@@ -502,9 +831,19 @@ class ServerDemuxTest(unittest.TestCase):
             # the chunked packet: raw chunk reassembled into item 1:
             assert keys[2][1] == b"\x01" * 32, keys[2]
             assert keys[2][2] == 3, keys[2]
+            # focus came after the keys it must be ordered against:
+            focuses = [p for p in received if p.get_type() == "window-focus"]
+            assert len(focuses) == 1, focuses
+            assert received.index(focuses[0]) > received.index(keys[1]), (received, focuses, keys)
             pointers = [p for p in received if p.get_type() == "pointer-position"]
             assert len(pointers) == 3, pointers
             assert [p[1] for p in pointers] == [0, 1, 2], pointers
+
+            # clean shutdown: the parser threads must exit and be joinable
+            proto.close()
+            assert proto.wait_for_io_threads_exit(timeout=5)
+            parse_thread.join(timeout=5)
+            assert not parse_thread.is_alive()
         asyncio.run(scenario())
 
 

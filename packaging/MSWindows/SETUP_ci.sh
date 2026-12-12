@@ -15,8 +15,9 @@ set -e
 XPKG="${MINGW_PACKAGE_PREFIX}-"
 PACMAN="pacman --noconfirm --needed -S"
 
-# Architecture-specific compiler flags for all C/C++ compilation
-# (Cython extensions, libsonic, etc.):
+# Architecture-specific compiler flags, for compilation that happens inside
+# this script. The CI build step (windows.yml) sets the same flags in its
+# env for BUILD.py's Cython/C++ compilation — exports here cannot reach it.
 if [ "$MSYSTEM_CARCH" = "aarch64" ]; then
     export CFLAGS="-mcpu=oryon-1 -O2"
     export CXXFLAGS="-mcpu=oryon-1 -O2"

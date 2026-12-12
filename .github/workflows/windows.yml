@@ -20,9 +20,11 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
             msystem: CLANGARM64
+            cflags: -mcpu=oryon-1 -O2
           - arch: x64
             runner: windows-latest
             msystem: CLANG64
+            cflags: -march=native -O2
 
     name: Build ${{ matrix.arch }} installer
     runs-on: ${{ matrix.runner }}
@@ -100,6 +102,11 @@ jobs:
       - name: Build
         env:
           PYTHONUNBUFFERED: "1"
+          # Arch-specific compiler flags for all C/C++ compilation
+          # (Cython extensions, libsonic, etc). SETUP_ci.sh cannot export
+          # these for this step: it is skipped entirely on cache hits.
+          CFLAGS: ${{ matrix.cflags }}
+          CXXFLAGS: ${{ matrix.cflags }}
         run: >-
           python packaging/MSWindows/BUILD.py
           --no-light --no-sign --no-sbom --no-msi --no-zip --no-run

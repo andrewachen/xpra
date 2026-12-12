@@ -48,6 +48,12 @@ class TestVerifyPacket(unittest.TestCase):
         assert packet_structure_error(Packet("test", [1.5])) == ""
         assert packet_structure_error(Packet("info-response", {"queue": {"tempo": 1.025}})) == ""
 
+    def test_non_finite_floats_rejected(self):
+        from math import inf, nan
+        for value in (nan, inf, -inf):
+            error = packet_structure_error(Packet("test", [value]))
+            self.assertIn("non-finite", error)
+
     def test_unsupported_nested_type(self):
         self.assertIn("unsupported", packet_structure_error(Packet("test", [{"a", "b"}])))
 

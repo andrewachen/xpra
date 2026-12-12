@@ -34,7 +34,7 @@ class DelayHistogram:
         for i in range(len(self._buckets)):
             self._buckets[i] *= JITTER_FORGET_FACTOR
         # increment the appropriate bucket:
-        idx = min(int(delay_ms / JITTER_BUCKET_MS), len(self._buckets) - 1)
+        idx = max(0, min(int(delay_ms / JITTER_BUCKET_MS), len(self._buckets) - 1))
         self._buckets[idx] += 1.0
         self._count += 1
 

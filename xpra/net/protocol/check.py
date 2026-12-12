@@ -3,6 +3,7 @@
 # Xpra is released under the terms of the GNU GPL v2, or, at your option, any
 # later version. See the file COPYING for details.
 
+from math import isfinite
 from typing import Any
 
 from xpra.net.common import Packet
@@ -66,7 +67,11 @@ def walk_packet(data, track_path: bool) -> tuple[str, tuple | None]:
             if len(value) > MAX_PACKET_TEXT_SIZE:
                 return f"packet string is too large: {len(value)} characters", path
             continue
-        if isinstance(value, (bytes, memoryview, int, bool, float)):
+        if isinstance(value, (bytes, memoryview, int, bool)):
+            continue
+        if isinstance(value, float):
+            if not isfinite(value):
+                return "packet contains a non-finite float value", path
             continue
         if value is None:
             return "packet contains a None value", path

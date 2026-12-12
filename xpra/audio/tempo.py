@@ -376,6 +376,10 @@ try:
             self._processor = None
             self._rate = 0
             self._channels = 0
+            # serializes set_tempo (GLib thread) against the
+            # create→configure→publish sequence in _ensure_processor
+            # (streaming thread) — see _ensure_processor:
+            self._tempo_lock = Lock()
             # cache last 2 buffers for priming — see sink.py for derivation:
             self._last_pcm = []
             self._skip_next = False
@@ -398,24 +402,31 @@ try:
             buffer passes through unmodified (avoids transition pop from
             the discontinuity between unprocessed and processed audio).
             """
-            was_normal = self._tempo == 1.0
-            self._tempo = tempo
-            # bind the processor ONCE: the streaming thread may run do_stop
-            # (setting _processor to None) at any point during this call
-            processor = self._processor
-            if not processor:
-                return
-            if tempo == 1.0:
-                processor.clear()
-            elif was_normal:
-                # transitioning from pass-through to active stretching:
-                processor.set_tempo(tempo)
-                self._prime_processor(processor)
-                # skip modifying the next buffer to avoid a pop at the
-                # boundary between unprocessed and processed audio:
-                self._skip_next = True
-            else:
-                processor.set_tempo(tempo)
+            # serialized with _ensure_processor: a set_tempo racing the
+            # create→configure→publish sequence used to fall through the
+            # None check and update only self._tempo, leaving the published
+            # processor at the OLD speed — and since the tick only re-sends
+            # when the desired tempo changes, the mismatch would persist
+            # indefinitely:
+            with self._tempo_lock:
+                was_normal = self._tempo == 1.0
+                self._tempo = tempo
+                # bind the processor ONCE: the streaming thread may run do_stop
+                # (setting _processor to None) at any point during this call
+                processor = self._processor
+                if not processor:
+                    return
+                if tempo == 1.0:
+                    processor.clear()
+                elif was_normal:
+                    # transitioning from pass-through to active stretching:
+                    processor.set_tempo(tempo)
+                    self._prime_processor(processor)
+                    # skip modifying the next buffer to avoid a pop at the
+                    # boundary between unprocessed and processed audio:
+                    self._skip_next = True
+                else:
+                    processor.set_tempo(tempo)
 
         def _prime_processor(self, processor):
             """Feed cached PCM to give sonic pitch context for immediate output.
@@ -437,14 +448,21 @@ try:
             if self._processor or self._rate == 0 or self._channels == 0:
                 return
             try:
-                processor = create_processor(self._rate, self._channels)
-                processor.set_tempo(self._tempo)
-                self._prime_processor(processor)
-                # publish only once the processor is fully configured, so a
-                # half-configured one is never visible to other threads:
-                self._processor = processor
-                self.tempo_status = "ready (%s, %iHz %ich)" % (
-                    get_backend_name(), self._rate, self._channels)
+                # hold the lifecycle lock across create→configure→publish:
+                # a concurrent set_tempo() (GLib thread) must either see the
+                # published processor or be applied to it after publication,
+                # never vanish into the unpublished state:
+                with self._tempo_lock:
+                    if self._processor:
+                        return
+                    processor = create_processor(self._rate, self._channels)
+                    processor.set_tempo(self._tempo)
+                    self._prime_processor(processor)
+                    # publish only once the processor is fully configured, so a
+                    # half-configured one is never visible to other threads:
+                    self._processor = processor
+                    self.tempo_status = "ready (%s, %iHz %ich)" % (
+                        get_backend_name(), self._rate, self._channels)
             except RuntimeError as e:
                 self.tempo_status = "create failed: %s" % e
 

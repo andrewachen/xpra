@@ -377,16 +377,19 @@ class AudioSink(AudioPipeline):
             self.av_sync_timer = 0
 
     def set_av_sync_target(self, target_ms: int) -> None:
+        new_target = max(0, target_ms)
+        if new_target > 0 and self.av_sync_timer == 0 \
+                and not self._ready_for_jitter_controller():
+            # the controller is not running yet and the queue takeover
+            # (clearing legacy refill's threshold) is still pending: defer
+            # the whole update. Assigning the target first would gate
+            # set_min_level/set_max_level with no timer running, and the
+            # retry would no longer take the first-target jump path.
+            # add_data and later target updates retry.
+            return
         prev_target = self.av_sync_target
-        self.av_sync_target = max(0, target_ms)
+        self.av_sync_target = new_target
         if self.av_sync_target > 0:
-            if self.av_sync_timer == 0 and not self._ready_for_jitter_controller():
-                # the controller is not running yet and the queue takeover
-                # (clearing legacy refill's threshold) is still pending:
-                # defer — installing the timer first would leave the
-                # threshold stuck, since the first tick gates set_min_level.
-                # add_data and later target updates retry.
-                return
             # jump buffer immediately on first target or significant increase
             # (waiting for the next tick adds up to 200ms delay):
             first_target = prev_target == 0

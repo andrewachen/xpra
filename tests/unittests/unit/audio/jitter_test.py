@@ -521,6 +521,16 @@ class TestSetAvSyncTarget(unittest.TestCase):
                 assert timeout_add.call_count == 0, "timer installed during contention"
         assert sink.queue.min_ms() == 100, "threshold cleared without the lock"
         assert sink.refill is True
+        # the deferred update must leave the target unset: assigning it
+        # would gate set_min_level/set_max_level with no timer running:
+        assert sink.av_sync_target == 0, "target assigned despite the deferral"
+        # and the retry must still take the first-target jump path:
+        with patch("xpra.audio.sink.GLib.timeout_add", return_value=0) as timeout_add, \
+                patch("xpra.audio.sink.GLib.source_remove"):
+            sink.set_av_sync_target(50)
+        assert sink.av_sync_target == 50
+        # jitter target from 30ms samples is 32 < 50 → jump = 50 + 30 headroom:
+        assert sink.queue.max_ms() == 80, f"first-target jump lost: {sink.queue.max_ms()}"
         # once the lock is free, add_data completes the takeover:
         sink.src = object()
         sink.can_push_buffer = lambda: True

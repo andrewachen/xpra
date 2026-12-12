@@ -9,6 +9,7 @@
 # ABOUTME: unit/client/test_audio_tempo.py.
 
 import unittest
+from threading import Lock
 from unittest.mock import patch
 
 
@@ -348,6 +349,7 @@ class TestTempoTransformLifecycle(unittest.TestCase):
             _last_pcm: list = []
             _skip_next = False
             _tempo = 1.0
+            _tempo_lock = Lock()
 
         cls.harness = Harness
 
@@ -446,6 +448,71 @@ class TestTempoTransformLifecycle(unittest.TestCase):
         # a second stop is a no-op, not a double destroy:
         assert harness.do_stop() is True
         assert proc.destroy_calls == 1
+
+    def test_set_tempo_during_priming_is_not_lost(self):
+        """ set_tempo runs on the GLib thread while priming runs native
+        calls on the streaming thread: a tempo change landing between
+        create and publish must not be lost — the published processor must
+        end up at the LATEST requested tempo (the tick only re-sends when
+        the desired tempo changes, so a stale speed persists forever) """
+        import threading
+
+        primed = threading.Event()
+        proceed = threading.Event()
+
+        class PrimingProcessor:
+            def __init__(self):
+                self.tempos: list[float] = []
+                self._overflow = b""
+
+            def set_tempo(self, tempo):
+                self.tempos.append(tempo)
+
+            def process_fixed_size(self, data):
+                # yield inside priming so the concurrent set_tempo lands
+                # between create and publish:
+                if not primed.is_set():
+                    primed.set()
+                    proceed.wait(1.0)
+                return data
+
+            def clear(self):
+                pass
+
+            def destroy(self):
+                pass
+
+        harness = self.harness()
+        harness._tempo = 1.0
+        harness._processor = None
+        harness._rate = 48000
+        harness._channels = 2
+        harness._last_pcm = [b"\0" * 4]
+        harness._skip_next = False
+        fake = PrimingProcessor()
+
+        def ensure():
+            with patch.object(self.tempo_module, "create_processor", lambda _r, _c: fake):
+                harness._ensure_processor()
+
+        ensure_thread = threading.Thread(target=ensure)
+
+        def glib_thread():
+            # the sink's av-sync timer calls set_tempo from the GLib thread:
+            primed.wait(1.0)
+            harness.set_tempo(1.025)
+
+        tempo_thread = threading.Thread(target=glib_thread)
+        ensure_thread.start()
+        tempo_thread.start()
+        proceed.set()  # let priming finish
+        ensure_thread.join()
+        tempo_thread.join()
+        assert harness._processor is fake, "processor was never published"
+        # the published processor must run at the latest requested tempo:
+        assert fake.tempos[-1] == 1.025, \
+            f"published processor kept a stale speed: {fake.tempos}"
+        assert harness._tempo == 1.025
 
 
 class FakeTransformBuffer:

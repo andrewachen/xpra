@@ -528,6 +528,17 @@ class TestUpdateAvSyncTarget(unittest.TestCase):
         calls = [c.args[0] for c in sink.set_av_sync_target.call_args_list]
         assert calls == [15, 0], f"zero target re-sent every tick: {calls}"
 
+    def test_stop_resets_av_sync_target_sent(self):
+        # the tracking slot must reset with the rest of the sink state, or
+        # a later av-sync=no tick in a reused client would see a stale value:
+        x = _make_client(av_sync=True, server_av_sync=True)
+        _make_av_sync_client(x)
+        x.get_subsystem = lambda name: WindowStatsStub(mean=30.0, stddev=5.0) if name == "window" else None
+        x._update_av_sync_target()
+        assert x._av_sync_target_sent == 15
+        x.stop_receiving_audio()
+        assert x._av_sync_target_sent == 0
+
 
 class TestJitterbufferLatencyAccounting(unittest.TestCase):
     """ the server's av-sync offset must include audio held in the rtpjitterbuffer """

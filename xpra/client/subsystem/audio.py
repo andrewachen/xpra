@@ -572,6 +572,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
             self._av_sync_timer = 0
         self._pitch_logged = False
         self.queue_used_sent = None
+        self._av_sync_target_sent = 0
         ss = self.sink
         log("stop_receiving_audio(%s) audio sink=%s", tell_server, ss)
         self.pending_audio.stop()

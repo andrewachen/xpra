@@ -160,6 +160,9 @@ class SonicProcessor:
             if not self._handle:
                 return
             self._lib.sonicDestroyStream(self._handle)
+            # drop the handle first: if the recreate fails, the processor
+            # must end up inert, not holding the stream that was destroyed:
+            self._handle = None
             self._handle = self._lib.sonicCreateStream(self._rate, self._channels)
             self._overflow = b""
             self.padding_count = 0
@@ -435,9 +438,11 @@ try:
                 return
             try:
                 processor = create_processor(self._rate, self._channels)
-                self._processor = processor
                 processor.set_tempo(self._tempo)
                 self._prime_processor(processor)
+                # publish only once the processor is fully configured, so a
+                # half-configured one is never visible to other threads:
+                self._processor = processor
                 self.tempo_status = "ready (%s, %iHz %ich)" % (
                     get_backend_name(), self._rate, self._channels)
             except RuntimeError as e:

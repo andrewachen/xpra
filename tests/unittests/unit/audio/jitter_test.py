@@ -424,6 +424,43 @@ class TestControllerGating(unittest.TestCase):
         assert sink.queue.min_ms() == 150, "first video target wiped the refill threshold"
         assert sink.queue.max_ms() >= 200
 
+    def test_floor_follows_live_threshold_without_refill_flag(self):
+        """ a threshold installed on the queue keeps the shrink floor
+        engaged even if the refill flag has not been cleared yet (the two
+        are cleared at different moments) """
+        sink = self.make_queue_sink()
+        sink.refill = False
+        sink.queue_state = "running"
+        sink.av_sync_target = 15
+        sink.queue.props["min-threshold-time"] = 150 * sink.queue.MS_TO_NS
+        sink.queue.props["max-size-time"] = 220 * sink.queue.MS_TO_NS
+        with patch("xpra.audio.sink.monotonic", FakeClock()):
+            sink._av_sync_tick()
+        assert sink.queue.max_ms() >= 200, \
+            f"shrunk below the live threshold: {sink.queue.max_ms()}"
+
+    def test_refill_completion_clears_threshold(self):
+        """ once the level catches up with the threshold, refill must end
+        AND the threshold must return to 0 — a threshold left installed
+        adds its latency permanently and holds stale audio back """
+        sink = self.make_queue_sink()
+        sink.refill = True
+        sink.queue_state = "running"
+        sink.src = object()
+        sink.can_push_buffer = lambda: True
+        sink.do_add_data = lambda data, metadata: True
+        sink.rec_queue_level = lambda data: None
+        sink.emit_info = lambda: None
+        sink.queue.props["min-threshold-time"] = 150 * sink.queue.MS_TO_NS
+        sink.queue.props["current-level-time"] = 150 * sink.queue.MS_TO_NS
+        # set_min_level / set_max_update are rate-limited to once a second
+        # and their last-update stamps are fresh from construction, so this
+        # exercises only the refill-exit branch:
+        sink.add_data(b"\0" * 4, {})
+        assert sink.refill is False, "refill never exited (clt > qmin is unreachable at the threshold)"
+        assert sink.queue.min_ms() == 0, \
+            f"threshold left installed after refill: {sink.queue.min_ms()}ms"
+
 
 class TestSetAvSyncTarget(unittest.TestCase):
 
@@ -465,6 +502,36 @@ class TestSetAvSyncTarget(unittest.TestCase):
             sink.set_av_sync_target(0)
         assert sink.av_sync_timer == 0
         remove.assert_called_once_with(987654)
+
+    def test_first_target_deferred_when_takeover_contended(self):
+        """ a first target with a tempo element must complete the same
+        takeover add_data requires: no timer, no queue writes while the
+        level lock is contended (a stuck threshold + gated set_min_level
+        would freeze the legacy buffering state) """
+        sink = self.make_queue_sink()
+        sink.tempo_element = object()
+        sink.refill = True
+        sink.queue.props["min-threshold-time"] = 100 * sink.queue.MS_TO_NS
+        for _ in range(JITTER_MIN_SAMPLES + 1):
+            sink._delay_histogram.add(30.0)
+        with sink.level_lock:  # simulate the streaming thread holding the lock
+            with patch("xpra.audio.sink.GLib.timeout_add") as timeout_add, \
+                    patch("xpra.audio.sink.GLib.source_remove"):
+                sink.set_av_sync_target(50)
+                assert timeout_add.call_count == 0, "timer installed during contention"
+        assert sink.queue.min_ms() == 100, "threshold cleared without the lock"
+        assert sink.refill is True
+        # once the lock is free, add_data completes the takeover:
+        sink.src = object()
+        sink.can_push_buffer = lambda: True
+        sink.do_add_data = lambda data, metadata: True
+        sink.rec_queue_level = lambda data: None
+        sink.emit_info = lambda: None
+        with patch("xpra.audio.sink.GLib.timeout_add", return_value=0) as timeout_add:
+            sink.add_data(b"\0" * 4, {})
+            assert timeout_add.call_count == 1, "takeover never completed"
+        assert sink.queue.min_ms() == 0
+        assert sink.refill is False
 
 
 class TestJitterControllerTakeover(unittest.TestCase):
@@ -575,6 +642,161 @@ class TestComputeJitterTarget(unittest.TestCase):
         for _ in range(50):
             h.add(999.0)
         assert self.compute(sink, h, deque()) <= MAX_JITTER_BUFFER
+
+
+class TestConcurrentReads(unittest.TestCase):
+    """ the histogram and peak deque are written from the streaming thread
+    and read from the GLib thread: a torn or interrupted read must not
+    raise (killing the av-sync timer for the whole session) or spike """
+
+    def test_compute_jitter_target_survives_concurrent_appends(self):
+        import sys
+        import threading
+        sink = make_sink()
+        for _ in range(JITTER_MIN_SAMPLES + 1):
+            sink._delay_histogram.add(5.0)
+        errors: list[Exception] = []
+        results: list[int] = []
+        done = threading.Event()
+        # barrier so the reader is inside its loop before the first append,
+        # and a tiny switch interval so preemption actually lands inside the
+        # iteration window:
+        start = threading.Barrier(2)
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            def appender():
+                try:
+                    start.wait()
+                    now = monotonic()
+                    for i in range(200000):
+                        sink._delay_peaks.append((now + (i % 1000) / 1000.0, 30.0))
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+                finally:
+                    done.set()
+
+            def reader():
+                try:
+                    start.wait()
+                    while not done.is_set():
+                        results.append(sink._compute_jitter_target())
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+
+            threads = [threading.Thread(target=appender), threading.Thread(target=reader)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(old_interval)
+        assert not errors, f"concurrent append/iterate raised: {errors}"
+        assert results, "reader never ran"
+        assert all(r <= MAX_JITTER_BUFFER for r in results)
+
+    def test_percentile_survives_concurrent_adds(self):
+        """ a concurrent add() first decays every bucket: a read that spans
+        adds must not return a spurious MAX_JITTER_BUFFER — with mass spread
+        across buckets, the decay can shrink the live sum below the
+        snapshot-based threshold, and the loop then falls off the end """
+        import sys
+        import threading
+        h = DelayHistogram()
+        errors: list[Exception] = []
+        torn: list[float] = []
+        done = threading.Event()
+        # only true bucket centroids are legal results; MAX_JITTER_BUFFER
+        # (500) is the fall-off-the-end tear value:
+        valid = {(i + 0.5) * JITTER_BUCKET_MS for i in range(JITTER_NUM_BUCKETS)}
+        # CPython's 5ms switch interval almost never lands inside the tiny
+        # read/add windows — force frequent switches to make the race
+        # observable:
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            start = threading.Barrier(2)
+
+            def adder():
+                try:
+                    start.wait()
+                    for i in range(50000):
+                        # spread the mass: p97 sits in a high bucket, so the
+                        # vulnerable window (sum → crossing bucket) is wide
+                        h.add(400.0 if i % 20 == 0 else 5.0)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+                finally:
+                    done.set()
+
+            def reader():
+                try:
+                    start.wait()
+                    while not done.is_set():
+                        p = h.percentile(0.97)
+                        # 0.0 is the legitimate empty-histogram result;
+                        # anything else must be a true bucket centroid
+                        if p != 0.0 and p not in valid:
+                            torn.append(p)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+
+            threads = [threading.Thread(target=adder), threading.Thread(target=reader)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(old_interval)
+        assert not errors, f"concurrent add/read raised: {errors}"
+        assert not torn, f"torn percentile reads: {torn[:5]}"
+
+
+class TestRealGstQueueDifferential(unittest.TestCase):
+    """ the fake queue must match the real GstQueue: run the critical
+    scenarios against the real element when GStreamer is available """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import gi
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init([])
+            cls.Gst = Gst
+            cls.queue = Gst.ElementFactory.make("queue")
+        except Exception as e:  # noqa: BLE001
+            raise unittest.SkipTest(f"GStreamer not usable: {e}")
+        if cls.queue is None:
+            raise unittest.SkipTest("no queue element available")
+
+    def test_negative_threshold_raises_typeerror(self):
+        try:
+            self.queue.set_property("min-threshold-time", -5)
+        except TypeError:
+            pass
+        else:
+            self.fail("real GstQueue accepted a negative guint64")
+
+    def test_low_target_scenario_on_real_queue(self):
+        """ the round-2 CRITICAL scenario on the real element: a small
+        video target with refill active must not raise and must leave a
+        workable min/max pair """
+        sink = make_sink()
+        sink.queue = self.queue
+        sink.tempo_element = None
+        sink.refill = True
+        sink.levels = deque((monotonic() - 5.0, v) for v in range(20))
+        with patch("xpra.audio.sink.GLib.timeout_add", return_value=0), \
+                patch("xpra.audio.sink.GLib.source_remove"):
+            sink.set_av_sync_target(15)
+        sink.last_min_update = monotonic() - 10
+        sink.set_min_level()
+        mst = self.queue.get_property("max-size-time") // 1_000_000
+        mtt = self.queue.get_property("min-threshold-time") // 1_000_000
+        assert mst >= 200, f"max-size-time={mst} below the refill floor"
+        assert mtt > 0, "refill could not install a threshold"
+        assert mtt < mst, f"min {mtt} >= max {mst}: queue would stall"
 
 
 def main():

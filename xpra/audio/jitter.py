@@ -40,12 +40,17 @@ class DelayHistogram:
 
     def percentile(self, pct: float) -> float:
         """Return the delay value at the given percentile (0.0 to 1.0)."""
-        total = sum(self._buckets)
+        # snapshot the buckets: a concurrent add() decays the whole list, so
+        # iterating it live could shrink the sum below the threshold computed
+        # from the pre-decay total and fall off the end into a spurious
+        # MAX_JITTER_BUFFER:
+        buckets = tuple(self._buckets)
+        total = sum(buckets)
         if total == 0:
             return 0.0
         threshold = total * pct
         cumulative = 0.0
-        for i, count in enumerate(self._buckets):
+        for i, count in enumerate(buckets):
             cumulative += count
             if cumulative >= threshold:
                 return (i + 0.5) * JITTER_BUCKET_MS

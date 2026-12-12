@@ -78,6 +78,15 @@ class TestTempoBackendDegradation(unittest.TestCase):
             assert "simulated: no such library" in tempo_module.get_load_error(), \
                 f"unexpected error text: {tempo_module.get_load_error()!r}"
 
+    def test_load_error_names_registration_failure(self):
+        # a loadable backend is useless without the registered element:
+        # the reported error must say so instead of the vague "unknown"
+        import xpra.audio.tempo as tempo_module
+        with patch.object(tempo_module, "_element_registered", False), \
+                patch.object(tempo_module, "_load_errors", []):
+            assert "registration" in tempo_module.get_load_error(), \
+                f"unexpected error text: {tempo_module.get_load_error()!r}"
+
 
 class RecordingSonicLib:
     """ fake libsonic: records calls and detects unsynchronized concurrent entry """
@@ -137,18 +146,26 @@ class StoppingSonicLib(RecordingSonicLib):
     def __init__(self, yield_cb=None):
         super().__init__()
         self._yield_cb = yield_cb
+        self.destroyed: set[int] = set()
+        self.creates = 0
 
     def _check_handle(self, handle):
         if handle is None:
             raise ValueError("use after destroy: handle is None")
+        if handle in self.destroyed:
+            raise ValueError(f"use after destroy: handle {handle}")
 
     def sonicCreateStream(self, _rate, _channels):
+        self.creates += 1
+        if self.creates > 1:
+            raise RuntimeError("no more streams")
         self._enter("create")
         self._exit()
         return 1
 
     def sonicDestroyStream(self, handle):
         self._check_handle(handle)
+        self.destroyed.add(handle)
         self._enter("destroy")
         self._exit()
 
@@ -239,6 +256,23 @@ class TestProcessorLifecycle(unittest.TestCase):
         proc.clear()
         proc.destroy()  # double destroy is fine
 
+    def test_clear_failure_leaves_processor_inert(self):
+        """ sonic's clear() is destroy + recreate: if the recreate fails,
+        the handle must be dropped (None) rather than left pointing at the
+        stream that was just destroyed """
+        lib = StoppingSonicLib()
+        proc = self.make_processor(lib)
+        try:
+            proc.clear()
+        except RuntimeError:
+            pass  # the backend failure itself may surface; that is fine
+        else:
+            self.fail("expected the backend recreate failure to surface")
+        assert proc.process_fixed_size(b"\0" * 1920) == b"\0" * 1920, \
+            "processor used the destroyed handle after a failed recreate"
+        proc.set_tempo(1.025)
+        proc.destroy()  # cleanup must be safe
+
     def test_destroy_during_process_is_serialized(self):
         import threading
         import xpra.audio.tempo as tempo_module
@@ -306,6 +340,7 @@ class TestTempoTransformLifecycle(unittest.TestCase):
             _prime_processor = transform._prime_processor
             do_transform_ip = transform.do_transform_ip
             _ensure_processor = transform._ensure_processor
+            do_stop = transform.do_stop
 
             tempo_count = 0
             probe_errors = 0
@@ -369,7 +404,10 @@ class TestTempoTransformLifecycle(unittest.TestCase):
         harness._last_pcm = []
         harness._skip_next = False
         buf = FakeTransformBuffer(b"\0" * 4)
-        flow = harness.do_transform_ip(buf)
+        # pin the backend: XPRA_TEMPO_BACKEND=passthrough must not change
+        # what this race test asserts
+        with patch.object(self.tempo_module, "TEMPO_BACKEND", "sonic"):
+            flow = harness.do_transform_ip(buf)
         assert flow == self.tempo_module.Gst.FlowReturn.OK, f"unexpected flow return: {flow}"
         assert proc.calls == 1, "processor never used"
         assert harness.probe_errors == 0, \
@@ -387,8 +425,27 @@ class TestTempoTransformLifecycle(unittest.TestCase):
         harness._tempo = 1.025
         harness._skip_next = True
         buf = FakeTransformBuffer(b"\0" * 4)
-        flow = harness.do_transform_ip(buf)
+        with patch.object(self.tempo_module, "TEMPO_BACKEND", "sonic"):
+            flow = harness.do_transform_ip(buf)
         assert flow == self.tempo_module.Gst.FlowReturn.OK, f"unexpected flow return: {flow}"
+
+    def test_do_stop_destroys_via_bound_reference(self):
+        class RecordableProcessor:
+            def __init__(self):
+                self.destroy_calls = 0
+
+            def destroy(self):
+                self.destroy_calls += 1
+
+        harness = self.harness()
+        proc = RecordableProcessor()
+        harness._processor = proc
+        assert harness.do_stop() is True
+        assert harness._processor is None
+        assert proc.destroy_calls == 1
+        # a second stop is a no-op, not a double destroy:
+        assert harness.do_stop() is True
+        assert proc.destroy_calls == 1
 
 
 class FakeTransformBuffer:

@@ -608,7 +608,12 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         # video decode component (for AV sync on LAN).
         # jitter measurement is handled entirely by the audio subprocess —
         # it combines this target with its own jitter histogram internally:
-        mean_ms, stddev_ms = self.get_video_decode_stats()
+        # decode stats live on the `window` subsystem (master composes
+        # subsystems as separate objects, unlike the fork's mixin layout):
+        window = self.get_subsystem("window")
+        if window is None:
+            return True
+        mean_ms, stddev_ms = window.get_video_decode_stats()
         if mean_ms > 0:
             av_component = max(mean_ms - AUDIO_PIPELINE_LATENCY_MS, stddev_ms + 10, 0)
         else:

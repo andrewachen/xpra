@@ -10,6 +10,7 @@ import ctypes
 import os
 import sys
 from ctypes import c_void_p, c_float, c_uint, c_int, c_short, POINTER
+from threading import Lock
 
 from xpra.log import Logger
 
@@ -104,49 +105,57 @@ class SonicProcessor:
         self._out_buf = (c_short * (8192 * channels))()
         self._overflow = b""
         self.padding_count = 0
+        # set_tempo runs on the GLib thread while process_fixed_size runs on
+        # the streaming thread (and do_stop may destroy the handle): ctypes
+        # calls release the GIL, so every native access must be serialized
+        # or a destroyed handle gets used mid-call:
+        self._lock = Lock()
 
     def set_tempo(self, tempo: float) -> None:
-        self._lib.sonicSetSpeed(self._handle, c_float(tempo))
+        with self._lock:
+            self._lib.sonicSetSpeed(self._handle, c_float(tempo))
 
     def process_fixed_size(self, data: bytes) -> bytes:
         """Feed int16 PCM, return same-size output for in-place buffer mod."""
-        target_len = len(data)
-        num_values = target_len // 2
-        num_frames = num_values // self._channels
-        in_buf = (c_short * num_values).from_buffer_copy(data)
-        self._lib.sonicWriteShortToStream(self._handle, in_buf, num_frames)
-        # read all available output:
-        avail = self._lib.sonicSamplesAvailable(self._handle)
-        if avail > 0:
-            max_frames = len(self._out_buf) // self._channels
-            read = self._lib.sonicReadShortFromStream(
-                self._handle, self._out_buf, min(avail, max_frames))
-            if read > 0:
-                out_values = read * self._channels
-                raw = bytes(ctypes.cast(self._out_buf,
-                                        POINTER(c_short * out_values)).contents)
+        with self._lock:
+            target_len = len(data)
+            num_values = target_len // 2
+            num_frames = num_values // self._channels
+            in_buf = (c_short * num_values).from_buffer_copy(data)
+            self._lib.sonicWriteShortToStream(self._handle, in_buf, num_frames)
+            # read all available output:
+            avail = self._lib.sonicSamplesAvailable(self._handle)
+            if avail > 0:
+                max_frames = len(self._out_buf) // self._channels
+                read = self._lib.sonicReadShortFromStream(
+                    self._handle, self._out_buf, min(avail, max_frames))
+                if read > 0:
+                    out_values = read * self._channels
+                    raw = bytes(ctypes.cast(self._out_buf,
+                                            POINTER(c_short * out_values)).contents)
+                else:
+                    raw = b""
             else:
                 raw = b""
-        else:
-            raw = b""
-        # fixed-size output via overflow management:
-        available = self._overflow + raw
-        if len(available) >= target_len:
-            result = available[:target_len]
-            self._overflow = available[target_len:]
-            return result
-        # not enough output — pad with original data (splice artifact possible):
-        self.padding_count += 1
-        result = available + data[len(available):]
-        self._overflow = b""
-        return result[:target_len]
+            # fixed-size output via overflow management:
+            available = self._overflow + raw
+            if len(available) >= target_len:
+                result = available[:target_len]
+                self._overflow = available[target_len:]
+                return result
+            # not enough output — pad with original data (splice artifact possible):
+            self.padding_count += 1
+            result = available + data[len(available):]
+            self._overflow = b""
+            return result[:target_len]
 
     def clear(self) -> None:
         # sonic has no clear — recreate the stream:
-        self._lib.sonicDestroyStream(self._handle)
-        self._handle = self._lib.sonicCreateStream(self._rate, self._channels)
-        self._overflow = b""
-        self.padding_count = 0
+        with self._lock:
+            self._lib.sonicDestroyStream(self._handle)
+            self._handle = self._lib.sonicCreateStream(self._rate, self._channels)
+            self._overflow = b""
+            self.padding_count = 0
 
     def destroy(self) -> None:
         if self._handle:
@@ -209,43 +218,49 @@ class SoundTouchProcessor:
         lib.soundtouch_setChannels(self._handle, channels)
         self._out_buf = (c_short * (8192 * channels))()
         self._overflow = b""
+        # same threading constraints as SonicProcessor (see there):
+        self._lock = Lock()
 
     def set_tempo(self, tempo: float) -> None:
-        self._lib.soundtouch_setTempo(self._handle, c_float(tempo))
+        with self._lock:
+            self._lib.soundtouch_setTempo(self._handle, c_float(tempo))
 
     def process_fixed_size(self, data: bytes) -> bytes:
         """Feed int16 PCM, return same-size output for in-place buffer mod."""
-        target_len = len(data)
-        num_values = target_len // 2
-        num_frames = num_values // self._channels
-        in_buf = (c_short * num_values).from_buffer_copy(data)
-        self._lib.soundtouch_putSamples_i16(self._handle, in_buf, num_frames)
-        max_frames = len(self._out_buf) // self._channels
-        received = self._lib.soundtouch_receiveSamples_i16(
-            self._handle, self._out_buf, max_frames)
-        if received > 0:
-            out_values = received * self._channels
-            raw = bytes(ctypes.cast(self._out_buf,
-                                    POINTER(c_short * out_values)).contents)
-        else:
-            raw = b""
-        available = self._overflow + raw
-        if len(available) >= target_len:
-            result = available[:target_len]
-            self._overflow = available[target_len:]
-            return result
-        result = available + data[len(available):]
-        self._overflow = b""
-        return result[:target_len]
+        with self._lock:
+            target_len = len(data)
+            num_values = target_len // 2
+            num_frames = num_values // self._channels
+            in_buf = (c_short * num_values).from_buffer_copy(data)
+            self._lib.soundtouch_putSamples_i16(self._handle, in_buf, num_frames)
+            max_frames = len(self._out_buf) // self._channels
+            received = self._lib.soundtouch_receiveSamples_i16(
+                self._handle, self._out_buf, max_frames)
+            if received > 0:
+                out_values = received * self._channels
+                raw = bytes(ctypes.cast(self._out_buf,
+                                        POINTER(c_short * out_values)).contents)
+            else:
+                raw = b""
+            available = self._overflow + raw
+            if len(available) >= target_len:
+                result = available[:target_len]
+                self._overflow = available[target_len:]
+                return result
+            result = available + data[len(available):]
+            self._overflow = b""
+            return result[:target_len]
 
     def clear(self) -> None:
-        self._lib.soundtouch_clear(self._handle)
-        self._overflow = b""
+        with self._lock:
+            self._lib.soundtouch_clear(self._handle)
+            self._overflow = b""
 
     def destroy(self) -> None:
-        if self._handle:
-            self._lib.soundtouch_destroyInstance(self._handle)
-            self._handle = None
+        with self._lock:
+            if self._handle:
+                self._lib.soundtouch_destroyInstance(self._handle)
+                self._handle = None
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +268,9 @@ class SoundTouchProcessor:
 # ---------------------------------------------------------------------------
 
 def tempo_available() -> bool:
-    """Check if any tempo backend is loadable."""
+    """Check if a tempo backend is loadable AND the Gst element registered."""
+    if not _element_registered:
+        return False
     if TEMPO_BACKEND == "none":
         return False
     if TEMPO_BACKEND == "passthrough":

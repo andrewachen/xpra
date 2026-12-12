@@ -109,7 +109,14 @@ class GLClientWindowBase(ClientWindow):
         if self.drawing_area:
             self.remove(self.drawing_area)
         visual_id = getattr(getattr(self._backing, "context", None), "visual_id", 0)
-        set_visual(widget, self._has_alpha, visual_id)
+        # On Intel Win32, force RGBA visual so the GDI surface has a proper
+        # alpha channel (Intel's pixel format has alpha bits even when none
+        # are requested, and DWM reads undefined alpha as transparent).
+        # _is_intel is None before detection, so `or False` ensures a clean bool.
+        from xpra.os_util import WIN32
+        from xpra.opengl.backing import GLWindowBackingBase
+        intel = WIN32 and (GLWindowBackingBase._is_intel or False)
+        set_visual(widget, self._has_alpha or intel, visual_id)
         widget.show()
         self.init_widget_events(widget)
         if self.size_constraints:

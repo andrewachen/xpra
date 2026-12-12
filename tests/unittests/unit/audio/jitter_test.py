@@ -87,6 +87,39 @@ class TestDelayHistogram(unittest.TestCase):
         expected = (JITTER_NUM_BUCKETS - 1 + 0.5) * JITTER_BUCKET_MS
         assert p50 == expected, f"expected {expected}, got {p50}"
 
+    def test_negative_sample_clamped(self):
+        # a negative delay must not index outside the histogram:
+        h = DelayHistogram()
+        h.add(-50.0)
+        assert h.count == 1
+        assert h.percentile(0.5) == 2.5, f"expected first bucket centroid 2.5, got {h.percentile(0.5)}"
+
+
+class FakeQueueElement:
+    """ records GStreamer element property access for controller tests """
+    MS_TO_NS = 1_000_000
+
+    def __init__(self, max_ms=450):
+        self.props = {
+            "max-size-time": max_ms * self.MS_TO_NS,
+            "min-threshold-time": 0,
+            "current-level-time": 0,
+        }
+        self.set_calls: list[tuple[str, object]] = []
+
+    def get_property(self, name):
+        return self.props[name]
+
+    def set_property(self, name, value):
+        self.set_calls.append((name, value))
+        self.props[name] = value
+
+    def max_ms(self) -> int:
+        return self.props["max-size-time"] // self.MS_TO_NS
+
+    def min_ms(self) -> int:
+        return self.props["min-threshold-time"] // self.MS_TO_NS
+
 
 def make_sink():
     """Construct a real AudioSink without starting a GStreamer pipeline."""
@@ -264,6 +297,98 @@ class TestReorderedPackets(unittest.TestCase):
         assert self.sink._delay_peaks == deque(maxlen=8), f"false peak: {self.sink._delay_peaks}"
         # server reference never moved backwards:
         assert self.sink._last_audio_server_time == 1180
+
+
+class TestControllerGating(unittest.TestCase):
+    """ Only one writer may own the queue's size properties per mode """
+
+    @staticmethod
+    def seeded_histogram(sink, delay_ms=200.0):
+        for _ in range(50):
+            sink._delay_histogram.add(delay_ms)
+
+    def make_queue_sink(self):
+        sink = make_sink()
+        sink.queue = FakeQueueElement()
+        sink.tempo_element = None
+        return sink
+
+    def test_max_level_defers_to_controller(self):
+        """ while a controller is active, legacy set_max_level must not touch max-size-time """
+        for target_attr, value in (("av_sync_target", 50), ("_jitter_target", 40)):
+            sink = self.make_queue_sink()
+            setattr(sink, target_attr, value)
+            sink.set_max_level()
+            assert not sink.queue.set_calls, \
+                f"set_max_level wrote {sink.queue.set_calls} while {target_attr}={value}"
+
+    def test_min_level_refill_retained_without_tempo(self):
+        """ without a tempo backend the legacy underrun refill must still run """
+        sink = self.make_queue_sink()
+        sink.av_sync_target = 50
+        sink.refill = True
+        sink.last_min_update = monotonic() - 10
+        now = monotonic()
+        sink.levels = deque((now - 5.0, v) for v in range(20))
+        sink.set_min_level()
+        # lrange=19 → mrange=max(119, UNDERRUN_MIN_LEVEL), mtt=min(max-50, mrange) > 0:
+        assert sink.queue.min_ms() > 0, \
+            f"legacy refill lost: min-threshold-time={sink.queue.min_ms()}"
+
+    def test_min_level_gated_with_tempo(self):
+        """ with a tempo element, the controller owns buffering: min-threshold stays 0 """
+        sink = self.make_queue_sink()
+        sink.tempo_element = object()  # any non-None element
+        sink.av_sync_target = 50
+        sink.refill = True
+        sink.last_min_update = monotonic() - 10
+        now = monotonic()
+        sink.levels = deque((now - 5.0, v) for v in range(20))
+        sink.set_min_level()
+        assert sink.queue.min_ms() == 0
+        assert not sink.queue.set_calls
+
+
+class TestSetAvSyncTarget(unittest.TestCase):
+
+    @staticmethod
+    def make_queue_sink():
+        sink = make_sink()
+        sink.queue = FakeQueueElement()
+        return sink
+
+    def test_jump_uses_combined_target(self):
+        """ the immediate queue jump must use max(video target, jitter target) """
+        from xpra.audio.gstreamer_util import MS_TO_NS
+        sink = self.make_queue_sink()
+        for _ in range(50):
+            sink._delay_histogram.add(200.0)
+        with patch("xpra.audio.sink.GLib.timeout_add", return_value=0), \
+                patch("xpra.audio.sink.GLib.source_remove"):
+            sink.set_av_sync_target(50)
+        # jitter target = int(p97 of 200ms samples) = 202 (bucket centroid 202.5),
+        # video target 50 → combined 202 + 30ms headroom (NOT 50+30=80):
+        assert sink.queue.max_ms() == 232, f"expected 232ms, got {sink.queue.max_ms()}"
+        assert sink.queue.props["max-size-time"] == 232 * MS_TO_NS
+
+    def test_pending_jitter_timer_not_cancelled(self):
+        """ a zero video target must not cancel the pending jitter controller """
+        sink = self.make_queue_sink()
+        for _ in range(JITTER_MIN_SAMPLES + 1):
+            sink._delay_histogram.add(30.0)
+        sink.av_sync_timer = 987654
+        with patch("xpra.audio.sink.GLib.source_remove") as remove:
+            sink.set_av_sync_target(0)
+        assert sink.av_sync_timer == 987654, "jitter controller timer was cancelled"
+        assert remove.call_args_list == [], f"source_remove called: {remove.call_args_list}"
+
+    def test_timer_cancelled_without_jitter_data(self):
+        sink = self.make_queue_sink()
+        sink.av_sync_timer = 987654
+        with patch("xpra.audio.sink.GLib.source_remove") as remove:
+            sink.set_av_sync_target(0)
+        assert sink.av_sync_timer == 0
+        remove.assert_called_once_with(987654)
 
 
 class TestComputeJitterTarget(unittest.TestCase):

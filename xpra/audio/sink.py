@@ -388,15 +388,21 @@ class AudioSink(AudioPipeline):
                 try:
                     if first_target:
                         self.queue.set_property("min-threshold-time", 0)
-                    target_max = self.av_sync_target + AV_SYNC_HEADROOM_MS
+                    # same combined target the tick uses: the video-derived
+                    # component must not shrink the jitter controller's queue:
+                    effective_target = max(self.av_sync_target, self._compute_jitter_target())
+                    target_max = effective_target + AV_SYNC_HEADROOM_MS
                     self.queue.set_property("max-size-time", target_max * MS_TO_NS)
-                    gstlog("av_sync: jump max-size-time=%i (target=%i, prev=%i)",
-                           target_max, self.av_sync_target, prev_target)
+                    gstlog("av_sync: jump max-size-time=%i (target=%i, jitter=%i, prev=%i)",
+                           target_max, self.av_sync_target, self._jitter_target, prev_target)
                 finally:
                     self.level_lock.release()
             if self.av_sync_timer == 0:
                 self.av_sync_timer = GLib.timeout_add(AV_SYNC_INTERVAL_MS, self._av_sync_tick)
-        elif self.av_sync_target == 0 and self._jitter_target == 0:
+        elif self.av_sync_target == 0 and self._jitter_target == 0 \
+                and self._delay_histogram.count < JITTER_MIN_SAMPLES:
+            # a zero video target must not cancel a pending jitter controller:
+            # the histogram may already hold enough samples for its first tick
             self.cancel_av_sync_timer()
 
     def _compute_jitter_target(self) -> int:
@@ -479,8 +485,9 @@ class AudioSink(AudioPipeline):
                 # the effect of the previous tempo, not the new one:
                 self._sample_memory = 0.0
             elif self.current_tempo != TEMPO_NORMAL:
-                # accumulate sample memory: at tempo T, each 20ms tick
-                # adds/removes (T-1.0) * OPUS_FRAME_MS worth of audio:
+                # accumulate sample memory: each 200ms tick at tempo T
+                # accounts for (T-1.0) * OPUS_FRAME_MS worth of audio
+                # added/removed by stretching:
                 self._sample_memory += (self.current_tempo - 1.0) * OPUS_FRAME_MS
         return True
 
@@ -561,7 +568,11 @@ class AudioSink(AudioPipeline):
         return True
 
     def set_min_level(self) -> None:
-        if self.av_sync_target > 0:
+        if self.tempo_element and (self.av_sync_target > 0 or self._jitter_target > 0):
+            # with a tempo element the controller owns buffering and
+            # PreemptiveExpand replaces the min-threshold refill —
+            # min-threshold-time must stay at 0 so stretched audio is
+            # not held back:
             return
         if not self.queue:
             return
@@ -596,7 +607,9 @@ class AudioSink(AudioPipeline):
             self.level_lock.release()
 
     def set_max_level(self) -> None:
-        if self.av_sync_target > 0:
+        if self.av_sync_target > 0 or self._jitter_target > 0:
+            # single writer: the av-sync controller owns max-size-time
+            # while it is active (with or without a tempo element)
             return
         if not self.queue:
             return
@@ -710,13 +723,13 @@ class AudioSink(AudioPipeline):
     def setup_jitter_probe(self) -> None:
         """RTP mode: measure jitter downstream of `rtpjitterbuffer`.
 
-        Locked decision (master-achen migration, Task 5): the rtpjitterbuffer
-        latency stays fixed (XPRA_AUDIO_RTP_LATENCY, default 60ms) and the
-        NetEQ-style controller adapts the downstream queue instead. Jitter is
-        therefore measured POST-jitterbuffer, so the histogram only sees the
-        jitter the jitterbuffer does NOT absorb — lateness beyond its latency.
-        The jitterbuffer's latency is accounted for separately: it is added to
-        the av-sync accounting in the audio client (`do_process_data`).
+        The rtpjitterbuffer latency stays fixed (XPRA_AUDIO_RTP_LATENCY,
+        default 60ms) and the NetEQ-style controller adapts the downstream
+        queue instead. Jitter is therefore measured POST-jitterbuffer, so the
+        histogram only sees the jitter the jitterbuffer does NOT absorb —
+        lateness beyond its latency. The jitterbuffer's latency is accounted
+        for separately: it is added to the av-sync accounting in the audio
+        client (`do_process_data`).
         On ordered-stream transports there is no jitterbuffer and the
         measurement runs off the packet metadata timestamps instead
         (`_measure_jitter` from `add_data`).
@@ -726,7 +739,7 @@ class AudioSink(AudioPipeline):
         Gst = gi_import("Gst")
         pad = self.queue.get_static_pad("sink")
         if pad:
-            pad.add_probe(Gst.PadProbeType.BUFFER, self.queue_jitter_probe, Gst.PadProbeReturn.OK)
+            pad.add_probe(Gst.PadProbeType.BUFFER, self.queue_jitter_probe, None)
 
     def queue_jitter_probe(self, _pad, info, _user_data) -> int:
         """Compare buffer arrival spacing against the post-jitterbuffer PTS spacing.
@@ -807,6 +820,14 @@ class AudioSink(AudioPipeline):
                     self.refill = False
         # start the av sync timer if jitter data is ready but no external target set it:
         if self.av_sync_timer == 0 and self._delay_histogram.count >= JITTER_MIN_SAMPLES:
+            if self.tempo_element and self.queue and self.level_lock.acquire(False):
+                # jitter controller takeover with tempo: the queue must be
+                # able to drain for PreemptiveExpand, so legacy refill's
+                # min-threshold must not hold audio back:
+                try:
+                    self.queue.set_property("min-threshold-time", 0)
+                finally:
+                    self.level_lock.release()
             self.av_sync_timer = GLib.timeout_add(AV_SYNC_INTERVAL_MS, self._av_sync_tick)
         self.emit_info()
 

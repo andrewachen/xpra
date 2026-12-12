@@ -22,8 +22,11 @@ if [ "$MSYSTEM_CARCH" = "aarch64" ]; then
     export CFLAGS="-mcpu=oryon-1 -O2"
     export CXXFLAGS="-mcpu=oryon-1 -O2"
 else
-    export CFLAGS="-march=native -O2"
-    export CXXFLAGS="-march=native -O2"
+    # x86-64-v3 (AVX2/FMA/BMI2): safe on every v3-capable x86-64 CPU.
+    # Not -march=native: the CI runner's CPU (heterogeneous Azure SKUs,
+    # sometimes AVX-512 Xeons) is not the destination machine.
+    export CFLAGS="-march=x86-64-v3 -O2"
+    export CXXFLAGS="-march=x86-64-v3 -O2"
 fi
 echo "Compiler flags: CFLAGS=${CFLAGS}"
 

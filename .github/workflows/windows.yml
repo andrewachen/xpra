@@ -24,7 +24,7 @@ jobs:
           - arch: x64
             runner: windows-latest
             msystem: CLANG64
-            cflags: -march=native -O2
+            cflags: -march=x86-64-v3 -O2
 
     name: Build ${{ matrix.arch }} installer
     runs-on: ${{ matrix.runner }}

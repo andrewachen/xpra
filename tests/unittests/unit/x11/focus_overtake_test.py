@@ -28,7 +28,8 @@ class FakeWindow:
 
     def __init__(self, shown=False):
         self.props = {"client-geometry": None, "shown": shown}
-        self.gave_focus = 0
+        # whether give_client_focus ran, and with the window hidden or shown:
+        self.focus_calls: list[bool] = []
 
     def is_tray(self) -> bool:
         return False
@@ -45,6 +46,10 @@ class FakeWindow:
     def set_property(self, name: str, value) -> None:
         self.props[name] = value
 
+    def get(self, name: str, default=None):
+        # the window model has no focused/attention-requested state here
+        return default
+
     def _update_client_geometry(self) -> None:
         pass
 
@@ -55,7 +60,7 @@ class FakeWindow:
         pass
 
     def give_client_focus(self) -> None:
-        self.gave_focus += 1
+        self.focus_calls.append(self.props["shown"])
 
 
 class TestWindowServer(SeamlessWindowServer):
@@ -122,35 +127,35 @@ class FocusOvertakeTest(unittest.TestCase):
         self.server._process_map(None, packet)
 
     def test_focus_overtaking_map_is_applied_when_shown(self):
-        # poisoned state: the focus packet arrived while the window was
-        # hidden, `_has_focus` was set but the X focus was never given
-        self.server._has_focus = self.wid
-        self.do_map()
+        # drive the real chain: the focus packet arrives while the window
+        # is still hidden (its map has not been processed yet)
+        self.server._focus(None, self.wid, None)
+        # focusing a hidden window silently fails on X11, but `_has_focus`
+        # was set anyway - the poisoned state:
+        assert self.server._has_focus == self.wid
+        assert self.window.focus_calls == [False], self.window.focus_calls
         # the map shows the window and gives it the focus it was denied:
+        self.do_map()
         assert self.window.get_property("shown") is True
-        assert self.window.gave_focus == 1, self.window.gave_focus
+        assert self.window.focus_calls == [False, True], self.window.focus_calls
+        # a repeated focus packet takes the early return: the focus was
+        # really given, no second XSetInputFocus
+        self.server._focus(None, self.wid, None)
+        assert self.window.focus_calls == [False, True], self.window.focus_calls
 
     def test_map_does_not_focus_other_windows(self):
         # a map of a window nobody focused must not steal the focus:
         self.server._has_focus = 99
         self.do_map()
         assert self.window.get_property("shown") is True
-        assert self.window.gave_focus == 0, self.window.gave_focus
+        assert self.window.focus_calls == [], self.window.focus_calls
 
     def test_map_of_already_shown_window_does_not_refocus(self):
         # the window was already shown: a map must not re-give focus
         self.window.props["shown"] = True
         self.server._has_focus = self.wid
         self.do_map()
-        assert self.window.gave_focus == 0, self.window.gave_focus
-
-    def test_repeated_focus_after_repair_is_a_noop(self):
-        self.server._has_focus = self.wid
-        self.do_map()  # repairs the poisoned focus
-        # a repeated focus packet for the same window takes the early
-        # return: focus was really given, no second XSetInputFocus
-        self.server._focus(None, self.wid, None)
-        assert self.window.gave_focus == 1, self.window.gave_focus
+        assert self.window.focus_calls == [], self.window.focus_calls
 
 
 def main():

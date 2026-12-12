@@ -11,8 +11,8 @@ from collections.abc import Callable, Sequence
 
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, DatagramReceived, H3Event
-from aioquic.h3.exceptions import H3Error, InvalidStreamStateError
-from aioquic.quic.exceptions import QuicError
+from aioquic.h3.exceptions import H3Error
+from aioquic.quic.exceptions import QuicError, StreamStateError
 from aioquic.quic.packet import QuicErrorCode
 
 from xpra.exit_codes import ExitCode
@@ -242,9 +242,9 @@ class XpraQuicConnection(Connection):
                 self.do_write_substream(stream_id, data)
                 self.transmit()
             except (H3Error, QuicError) as e:
-                if isinstance(e, InvalidStreamStateError):
-                    # the stream cannot carry data anymore (never opened,
-                    # reset or stop-sent): retrying cannot help
+                if isinstance(e, StreamStateError):
+                    # the raw QUIC stream cannot carry data anymore (never
+                    # opened, reset or stop-sent): retrying cannot help
                     log(f"substream {stream_id} cannot send, packet {packet_type} dropped")
                     return
                 if self.closed or stream_id not in self._substream_ids \

@@ -43,6 +43,7 @@ if HAVE_AIOQUIC:
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.connection import QuicConnection
     from aioquic.quic.events import ProtocolNegotiated, StreamDataReceived, StreamReset, StopSendingReceived
+    from aioquic.quic.exceptions import StreamStateError
 
 INPUT_STREAM_HEADER = b"xpra:input\n"
 
@@ -358,6 +359,25 @@ class ClientResetTest(unittest.TestCase):
             assert send_stream_data.call_count == 0, send_stream_data.call_args_list
         asyncio.run(scenario())
 
+    def test_stream_state_error_dropped_while_sid_registered(self):
+        async def scenario():
+            quic, client, wsc, sid = self.make_client()
+            loop = DeferredLoop()
+            # queue a substream write; the raw QUIC layer raises
+            # StreamStateError when the write runs (e.g. the transport
+            # already processed a reset before our event handler saw it),
+            # while the sid is STILL registered:
+            with patch("xpra.net.quic.connection.get_threaded_loop", lambda: loop):
+                assert wsc.write_substream(b"\x50\x00\x00\x00\x00fake-record", "keyboard-event") == 16
+            assert sid in wsc._substream_ids
+
+            def raise_stream_state(*args, **kwargs):
+                raise StreamStateError("Cannot send on a stream which is not open")
+            with patch.object(quic, "send_stream_data", side_effect=raise_stream_state) as send_stream_data:
+                loop.run()  # must not raise
+            assert send_stream_data.call_count == 1, send_stream_data.call_args_list
+        asyncio.run(scenario())
+
 
 @unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
 class FramingRoutingTest(unittest.TestCase):
@@ -453,12 +473,6 @@ class SubstreamParseStateTest(unittest.TestCase):
         proto = WebSocketProtocol(MagicMock(), lambda p, packet: received.append(packet))
         proto.enable_default_encoder()
         return proto, received, proto._encoder
-
-    def run_loop(self, proto):
-        thread = Thread(target=proto.do_substream_parse_loop, daemon=True)
-        thread.start()
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "substream parse thread did not exit"
 
     def test_drop_substream_state_evicts_pending(self):
         proto, received, encoder = self.make_proto()
@@ -972,10 +986,9 @@ class ServerDemuxTest(unittest.TestCase):
 
             # clean shutdown: this QUIC connection never completed a
             # handshake, nothing can send on it and both close paths send
-            # (the ws close frame, the H3 :status trailer). The H3 layer
-            # checks the QUIC stream state before handing over the data,
-            # so stub both; any write that still races through is dropped
-            # by the write path's closed/invalid-state guards:
+            # (the ws close frame, the H3 :status trailer): the H3 layer
+            # raises InvalidStreamStateError before the transport is even
+            # reached, so stub the send path for the teardown:
             quic_connection = wsc.connection.quic_connection
             with patch.object(quic_connection, "can_send_stream_data", lambda stream_id: True), \
                     patch.object(quic_connection, "send_stream_data"):

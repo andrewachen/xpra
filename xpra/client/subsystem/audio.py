@@ -156,10 +156,13 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         self.server_send: bool = False
         self.server_stream_packet: bool = False
         self.init_audio_keepalive_state()
-        self.queue_used_sent: int = 0
+        # last av-sync value sent to the server (queue level + jitterbuffer
+        # latency); None until the first one goes out:
+        self.queue_used_sent: int | None = None
         self.wants_capabilities = False            # flag indicating that the server wants 'audio-capabilities'
         self._av_sync_timer: int = 0
         self._pitch_logged: bool = False
+        self._last_pitch_status: str = ""
         # duplicated from ServerInfo mixin:
         self._remote_machine_id = ""
 
@@ -565,6 +568,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
             GLib.source_remove(self._av_sync_timer)
             self._av_sync_timer = 0
         self._pitch_logged = False
+        self.queue_used_sent = None
         ss = self.sink
         log("stop_receiving_audio(%s) audio sink=%s", tell_server, ss)
         self.pending_audio.stop()
@@ -605,11 +609,13 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         if not ss:
             self._av_sync_timer = 0
             return False
-        # video decode component (for AV sync on LAN).
+        # video decode component (for AV sync on LAN), only with --av-sync:
         # jitter measurement is handled entirely by the audio subprocess —
-        # it combines this target with its own jitter histogram internally:
+        # it adapts the downstream queue independently of this option;
         # decode stats live on the `window` subsystem (master composes
         # subsystems as separate objects, unlike the fork's mixin layout):
+        if not self.av_sync:
+            return True
         window = self.get_subsystem("window")
         if window is None:
             return True
@@ -621,7 +627,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         qinfo = typedict(ss.get_info()).dictget("queue") or {}
         qi = typedict(qinfo)
         pitch_status = qi.strget("pitch_status", "")
-        if not self._pitch_logged or (pitch_status and pitch_status != getattr(self, "_last_pitch_status", "")):
+        if not self._pitch_logged or (pitch_status and pitch_status != self._last_pitch_status):
             self._pitch_logged = True
             self._last_pitch_status = pitch_status
             if qi.boolget("pitch"):
@@ -887,18 +893,18 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
             queue_used = typedict(qinfo or {}).intget("cur", -1)
             if queue_used < 0:
                 return
-            delta = (self.queue_used_sent or 0) - queue_used
-            # avsynclog("server audio sync: queue info=%s, last sent=%s, delta=%s",
-            #    dict((k,v) for (k,v) in info.items() if k.startswith("queue")), self.queue_used_sent, delta)
+            # audio buffered in the rtpjitterbuffer sits ahead of the queue
+            # and is invisible to queue.cur — the server's av-sync offset
+            # must account for the total audio delay, so track and send the
+            # total (a jitterbuffer-less stream simply adds 0):
+            jb = typedict(sinfo.dictget("jitterbuffer") or {})
+            total_used = queue_used + jb.intget("latency", 0)
+            delta = (self.queue_used_sent or 0) - total_used
             if self.queue_used_sent is None or abs(delta) >= DELTA_THRESHOLD:
                 avsynclog("server audio sync: sending updated queue.used=%i (was %s)",
-                          queue_used, (self.queue_used_sent or "unset"))
-                self.queue_used_sent = queue_used
-                # audio buffered in the rtpjitterbuffer sits ahead of the queue
-                # and is invisible to queue.cur — add its latency so the
-                # server's av-sync offset accounts for the total audio delay:
-                jb = typedict(sinfo.dictget("jitterbuffer") or {})
-                v = queue_used + self.av_sync_delta + jb.intget("latency", 0)
+                          total_used, (self.queue_used_sent if self.queue_used_sent is not None else "unset"))
+                self.queue_used_sent = total_used
+                v = total_used + self.av_sync_delta
                 if self.av_sync_delta or jb.intget("latency", 0):
                     avsynclog(" adjusted value=%i with sync delta=%i, jitterbuffer latency=%i",
                               v, self.av_sync_delta, jb.intget("latency", 0))

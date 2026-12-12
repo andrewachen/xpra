@@ -460,6 +460,91 @@ class TestSendAudioSync(unittest.TestCase):
         assert not x._sent
 
 
+class WindowStatsStub:
+    """ stands in for the `window` subsystem's decode stats """
+
+    def __init__(self, mean=0.0, stddev=0.0):
+        self.stats = (mean, stddev)
+
+    def get_video_decode_stats(self):
+        return self.stats
+
+
+def _make_av_sync_client(x, queue_cur=0, jb_latency=0):
+    """ wire a client for _update_av_sync_target / do_process_data av-sync paths """
+    x.get_subsystem = lambda name: WindowStatsStub() if name == "window" else None
+    sink = _make_sink(x)
+    sink.get_info = MagicMock(return_value={
+        "queue": {"cur": queue_cur, "max": 450, "min": 0, "tempo": 1.0,
+                  "pitch": False, "pitch_backend": "none", "pitch_status": "",
+                  "tempo_adjusted": 0, "probe_errors": 0, "padded": 0,
+                  "jitter_p97": 0.0, "jitter_target": 0, "jitter_samples": 0},
+        "jitterbuffer": {"latency": jb_latency},
+    })
+    return sink
+
+
+class TestUpdateAvSyncTarget(unittest.TestCase):
+
+    def test_disabled_by_av_sync_option(self):
+        # --av-sync=no must disable the video-derived delay syncing:
+        x = _make_client(av_sync=False, server_av_sync=True)
+        sink = _make_av_sync_client(x)
+        x._update_av_sync_target()
+        sink.set_av_sync_target.assert_not_called()
+
+    def test_sets_video_derived_target(self):
+        x = _make_client(av_sync=True, server_av_sync=True)
+        sink = _make_av_sync_client(x)
+        x.get_subsystem = lambda name: WindowStatsStub(mean=30.0, stddev=5.0) if name == "window" else None
+        assert x._update_av_sync_target() is True
+        # av = max(30-25, 5+10, 0) = 15:
+        sink.set_av_sync_target.assert_called_once_with(15)
+
+    def test_no_window_subsystem_is_tolerated(self):
+        x = _make_client(av_sync=True, server_av_sync=True)
+        sink = _make_av_sync_client(x)
+        x.get_subsystem = lambda _name: None
+        assert x._update_av_sync_target() is True
+        # no decode stats source: leave the target alone (the subprocess's
+        # jitter controller is unaffected):
+        sink.set_av_sync_target.assert_not_called()
+
+
+class TestJitterbufferLatencyAccounting(unittest.TestCase):
+    """ the server's av-sync offset must include audio held in the rtpjitterbuffer """
+
+    def test_initial_state_is_unset(self):
+        x = _make_client()
+        assert x.queue_used_sent is None
+
+    def test_fires_with_empty_queue_and_jitterbuffer_latency(self):
+        x = _make_client(av_sync=True, server_av_sync=True)
+        _make_av_sync_client(x, queue_cur=0, jb_latency=60)
+        x.do_process_data(("opus", b"", {}, ()))
+        from xpra.net.packet_type import AUDIO_CONTROL
+        assert (AUDIO_CONTROL, "sync", 60) in x._sent, f"sent: {x._sent}"
+
+    def test_value_includes_latency(self):
+        x = _make_client(av_sync=True, server_av_sync=True)
+        _make_av_sync_client(x, queue_cur=20, jb_latency=60)
+        x.do_process_data(("opus", b"", {}, ()))
+        from xpra.net.packet_type import AUDIO_CONTROL
+        assert (AUDIO_CONTROL, "sync", 80) in x._sent, f"sent: {x._sent}"
+        # the sent TOTAL is tracked, so a steady stream does not re-send:
+        sent_count = len(x._sent)
+        x.do_process_data(("opus", b"", {}, ()))
+        assert len(x._sent) == sent_count, "re-sent without a delta"
+
+    def test_reset_on_stop(self):
+        x = _make_client(av_sync=True, server_av_sync=True)
+        _make_av_sync_client(x, queue_cur=20, jb_latency=60)
+        x.do_process_data(("opus", b"", {}, ()))
+        assert x.queue_used_sent is not None
+        x.stop_receiving_audio()
+        assert x.queue_used_sent is None
+
+
 # ---------------------------------------------------------------------------
 # sink_state_changed / sink_exit / process_stopped
 # ---------------------------------------------------------------------------

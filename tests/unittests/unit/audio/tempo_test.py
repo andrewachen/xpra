@@ -129,6 +129,55 @@ class RecordingSonicLib:
         return 0
 
 
+class StoppingSonicLib(RecordingSonicLib):
+    """ fake libsonic that yields inside the write call and rejects a
+    destroyed (None) handle — on the real ctypes API a destroyed handle
+    used mid-call is a native crash, not a polite exception """
+
+    def __init__(self, yield_cb=None):
+        super().__init__()
+        self._yield_cb = yield_cb
+
+    def _check_handle(self, handle):
+        if handle is None:
+            raise ValueError("use after destroy: handle is None")
+
+    def sonicCreateStream(self, _rate, _channels):
+        self._enter("create")
+        self._exit()
+        return 1
+
+    def sonicDestroyStream(self, handle):
+        self._check_handle(handle)
+        self._enter("destroy")
+        self._exit()
+
+    def sonicSetSpeed(self, handle, _speed):
+        self._check_handle(handle)
+        self._enter("set-speed")
+        self._exit()
+
+    def sonicWriteShortToStream(self, handle, _data, _frames):
+        self._check_handle(handle)
+        self._enter("write")
+        if self._yield_cb:
+            self._yield_cb()
+        self._exit()
+        return 0
+
+    def sonicReadShortFromStream(self, handle, _buf, _max):
+        self._check_handle(handle)
+        self._enter("read")
+        self._exit()
+        return 0
+
+    def sonicSamplesAvailable(self, handle):
+        self._check_handle(handle)
+        self._enter("available")
+        self._exit()
+        return 0
+
+
 class TestProcessorSerialization(unittest.TestCase):
     """
     set_tempo runs on the GLib thread while do_transform_ip runs on the
@@ -168,6 +217,195 @@ class TestProcessorSerialization(unittest.TestCase):
             proc.destroy()
             assert not errors, f"concurrent access raised: {errors}"
             assert lib.max_depth == 1, f"unsynchronized native calls: max_depth={lib.max_depth}"
+
+
+class TestProcessorLifecycle(unittest.TestCase):
+    """ do_stop can destroy the processor at any moment: every entry point
+    must serialize against destroy and be inert once it has happened """
+
+    def make_processor(self, lib):
+        import xpra.audio.tempo as tempo_module
+        with patch.object(tempo_module, "_sonic_lib", lib), \
+                patch.object(tempo_module, "_sonic_checked", True):
+            return tempo_module.SonicProcessor(48000, 2)
+
+    def test_calls_after_destroy_are_inert(self):
+        lib = StoppingSonicLib()
+        proc = self.make_processor(lib)
+        proc.destroy()
+        # every call must be a clean no-op / passthrough, not a ctypes crash:
+        assert proc.process_fixed_size(b"\0" * 1920) == b"\0" * 1920
+        proc.set_tempo(1.025)
+        proc.clear()
+        proc.destroy()  # double destroy is fine
+
+    def test_destroy_during_process_is_serialized(self):
+        import threading
+        import xpra.audio.tempo as tempo_module
+        entered = threading.Event()
+
+        def yield_once():
+            # park inside the write call (lock held) so the destroyer
+            # thread provably races with an in-flight native call:
+            if not entered.is_set():
+                entered.set()
+                import time
+                time.sleep(0.05)
+
+        lib = StoppingSonicLib(yield_once)
+        with patch.object(tempo_module, "_sonic_lib", lib), \
+                patch.object(tempo_module, "_sonic_checked", True):
+            proc = tempo_module.SonicProcessor(48000, 2)
+            errors: list[Exception] = []
+            results: list[bytes] = []
+
+            def stretch():
+                try:
+                    for _ in range(50):
+                        results.append(proc.process_fixed_size(b"\0" * 1920))
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+
+            def stopper():
+                try:
+                    entered.wait(1.0)
+                    proc.destroy()
+                except Exception as e:  # noqa: BLE001
+                    errors.append(e)
+
+            threads = [threading.Thread(target=stretch), threading.Thread(target=stopper)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not errors, f"destroy raced with process: {errors}"
+            assert lib.max_depth == 1, f"unsynchronized native calls: max_depth={lib.max_depth}"
+            # after destroy the processor is inert, not crashing:
+            assert proc.process_fixed_size(b"\0" * 1920) == b"\0" * 1920
+
+
+class TestTempoTransformLifecycle(unittest.TestCase):
+    """ the transform must bind its processor reference ONCE per call and
+    tolerate the streaming thread setting _processor=None (do_stop) mid-call """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import xpra.audio.tempo as tempo_module
+            transform = tempo_module.TempoTransform
+        except Exception as e:  # noqa: BLE001
+            raise unittest.SkipTest(f"GStreamer bindings not available: {e}")
+        if transform is None:
+            raise unittest.SkipTest("TempoTransform not available")
+        cls.tempo_module = tempo_module
+
+        # an instance-less harness: the real method bodies, bound to a plain
+        # object (GstBase.BaseTransform cannot be instantiated before Gst.init)
+        class Harness:
+            set_tempo = transform.set_tempo
+            _prime_processor = transform._prime_processor
+            do_transform_ip = transform.do_transform_ip
+            _ensure_processor = transform._ensure_processor
+
+            tempo_count = 0
+            probe_errors = 0
+            tempo_status = ""
+            _last_pcm: list = []
+            _skip_next = False
+            _tempo = 1.0
+
+        cls.harness = Harness
+
+    def test_set_tempo_survives_stop_midcall(self):
+        class StoppingProcessor:
+            def __init__(self, owner):
+                self._owner = owner
+
+            def set_tempo(self, tempo):
+                # simulate the streaming thread running do_stop concurrently:
+                self._owner._processor = None
+
+            def clear(self):
+                self._owner._processor = None
+
+            def process_fixed_size(self, data):
+                return data
+
+        harness = self.harness()
+        harness._tempo = 1.0
+        harness._processor = StoppingProcessor(harness)
+        harness._last_pcm = [b"\0" * 4]
+        harness._skip_next = False
+        harness.set_tempo(1.025)  # was_normal path primes the processor
+        assert harness._skip_next is True
+
+    def vanishing_harness(self, proc):
+        """ a harness whose _processor answers exactly one access with the
+        live processor and None afterwards (concurrent do_stop) """
+        reads = 0
+
+        def processor_property(_inst):
+            nonlocal reads
+            reads += 1
+            return proc if reads == 1 else None
+
+        # fresh subclass so the property does not leak between tests:
+        cls = type("VanishingHarness", (self.harness,),
+                   {"_processor": property(processor_property)})
+        return cls()
+
+    def test_transform_ip_survives_stop_midcall(self):
+        class VanishingProcessor:
+            def __init__(self):
+                self.calls = 0
+
+            def process_fixed_size(self, data):
+                self.calls += 1
+                return data
+
+        proc = VanishingProcessor()
+        harness = self.vanishing_harness(proc)
+        harness._tempo = 1.025
+        harness._last_pcm = []
+        harness._skip_next = False
+        buf = FakeTransformBuffer(b"\0" * 4)
+        flow = harness.do_transform_ip(buf)
+        assert flow == self.tempo_module.Gst.FlowReturn.OK, f"unexpected flow return: {flow}"
+        assert proc.calls == 1, "processor never used"
+        assert harness.probe_errors == 0, \
+            f"stop race counted as a processing error: {harness.tempo_status!r}"
+        assert harness.tempo_count == 1, "output not written"
+        assert bytes(buf.mapped.data) == b"\0" * 4
+
+    def test_skip_next_survives_stop_midcall(self):
+        class VanishingProcessor:
+            def process_fixed_size(self, data):
+                return data
+
+        proc = VanishingProcessor()
+        harness = self.vanishing_harness(proc)
+        harness._tempo = 1.025
+        harness._skip_next = True
+        buf = FakeTransformBuffer(b"\0" * 4)
+        flow = harness.do_transform_ip(buf)
+        assert flow == self.tempo_module.Gst.FlowReturn.OK, f"unexpected flow return: {flow}"
+
+
+class FakeTransformBuffer:
+    """ enough of a Gst.Buffer for do_transform_ip: map/unmap with data """
+
+    class MapInfo:
+        def __init__(self, data: bytes):
+            self.data = bytearray(data)
+
+    def __init__(self, data: bytes):
+        self.mapped = self.MapInfo(data)
+
+    def map(self, _flags):
+        return True, self.mapped
+
+    def unmap(self, _info):
+        pass
 
 
 def main():

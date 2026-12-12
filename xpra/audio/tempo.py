@@ -113,11 +113,16 @@ class SonicProcessor:
 
     def set_tempo(self, tempo: float) -> None:
         with self._lock:
+            if not self._handle:
+                return
             self._lib.sonicSetSpeed(self._handle, c_float(tempo))
 
     def process_fixed_size(self, data: bytes) -> bytes:
         """Feed int16 PCM, return same-size output for in-place buffer mod."""
         with self._lock:
+            if not self._handle:
+                # destroyed (do_stop) mid-transform: pass through untouched
+                return data
             target_len = len(data)
             num_values = target_len // 2
             num_frames = num_values // self._channels
@@ -152,13 +157,17 @@ class SonicProcessor:
     def clear(self) -> None:
         # sonic has no clear — recreate the stream:
         with self._lock:
+            if not self._handle:
+                return
             self._lib.sonicDestroyStream(self._handle)
             self._handle = self._lib.sonicCreateStream(self._rate, self._channels)
             self._overflow = b""
             self.padding_count = 0
 
     def destroy(self) -> None:
-        if self._handle:
+        with self._lock:
+            if not self._handle:
+                return
             self._lib.sonicDestroyStream(self._handle)
             self._handle = None
 
@@ -223,11 +232,16 @@ class SoundTouchProcessor:
 
     def set_tempo(self, tempo: float) -> None:
         with self._lock:
+            if not self._handle:
+                return
             self._lib.soundtouch_setTempo(self._handle, c_float(tempo))
 
     def process_fixed_size(self, data: bytes) -> bytes:
         """Feed int16 PCM, return same-size output for in-place buffer mod."""
         with self._lock:
+            if not self._handle:
+                # destroyed (do_stop) mid-transform: pass through untouched
+                return data
             target_len = len(data)
             num_values = target_len // 2
             num_frames = num_values // self._channels
@@ -253,6 +267,8 @@ class SoundTouchProcessor:
 
     def clear(self) -> None:
         with self._lock:
+            if not self._handle:
+                return
             self._lib.soundtouch_clear(self._handle)
             self._overflow = b""
 
@@ -284,7 +300,10 @@ def tempo_available() -> bool:
 
 def get_load_error() -> str:
     """Return description of why tempo backends failed to load."""
-    return "; ".join(_load_errors) if _load_errors else "unknown"
+    errors = list(_load_errors)
+    if not _element_registered:
+        errors.append("tempo element registration failed")
+    return "; ".join(errors) if errors else "unknown"
 
 
 def get_backend_name() -> str:
@@ -378,28 +397,31 @@ try:
             """
             was_normal = self._tempo == 1.0
             self._tempo = tempo
-            if not self._processor:
+            # bind the processor ONCE: the streaming thread may run do_stop
+            # (setting _processor to None) at any point during this call
+            processor = self._processor
+            if not processor:
                 return
             if tempo == 1.0:
-                self._processor.clear()
+                processor.clear()
             elif was_normal:
                 # transitioning from pass-through to active stretching:
-                self._processor.set_tempo(tempo)
-                self._prime_processor()
+                processor.set_tempo(tempo)
+                self._prime_processor(processor)
                 # skip modifying the next buffer to avoid a pop at the
                 # boundary between unprocessed and processed audio:
                 self._skip_next = True
             else:
-                self._processor.set_tempo(tempo)
+                processor.set_tempo(tempo)
 
-        def _prime_processor(self):
+        def _prime_processor(self, processor):
             """Feed cached PCM to give sonic pitch context for immediate output.
 
             Discards the priming output so already-played audio isn't echoed.
             """
             for pcm in self._last_pcm:
-                self._processor.process_fixed_size(pcm)
-            self._processor._overflow = b""
+                processor.process_fixed_size(pcm)
+            processor._overflow = b""
 
         def do_set_caps(self, incaps, outcaps):
             s = incaps.get_structure(0)
@@ -412,9 +434,10 @@ try:
             if self._processor or self._rate == 0 or self._channels == 0:
                 return
             try:
-                self._processor = create_processor(self._rate, self._channels)
-                self._processor.set_tempo(self._tempo)
-                self._prime_processor()
+                processor = create_processor(self._rate, self._channels)
+                self._processor = processor
+                processor.set_tempo(self._tempo)
+                self._prime_processor(processor)
                 self.tempo_status = "ready (%s, %iHz %ich)" % (
                     get_backend_name(), self._rate, self._channels)
             except RuntimeError as e:
@@ -433,18 +456,23 @@ try:
             if self._tempo == 1.0 or not data:
                 return Gst.FlowReturn.OK
 
+            # bind the processor ONCE: do_stop on the streaming thread may
+            # set _processor to None at any point during this call
+            processor = self._processor
+
             # skip the first buffer after a 1.0→non-1.0 transition to
             # avoid a pop at the unprocessed/processed audio boundary.
             # feed the data to sonic (builds context) but don't write back:
             if self._skip_next:
                 self._skip_next = False
-                if self._processor:
-                    self._processor.process_fixed_size(data)
+                if processor:
+                    processor.process_fixed_size(data)
                 return Gst.FlowReturn.OK
 
-            if not self._processor:
+            if not processor:
                 self._ensure_processor()
-                if not self._processor:
+                processor = self._processor
+                if not processor:
                     return Gst.FlowReturn.OK
 
             try:
@@ -453,7 +481,7 @@ try:
                     # if this pops, the issue is the pipeline, not the library:
                     output = data
                 else:
-                    output = self._processor.process_fixed_size(data)
+                    output = processor.process_fixed_size(data)
                 ok, map_info = buf.map(Gst.MapFlags.WRITE)
                 if ok:
                     map_info.data[:len(output)] = output
@@ -469,9 +497,12 @@ try:
             return Gst.FlowReturn.OK
 
         def do_stop(self):
-            if self._processor:
-                self._processor.destroy()
-                self._processor = None
+            # bind once: a concurrent set_tempo/do_transform_ip must not see
+            # a half-torn-down state, and destroy() must run exactly once
+            processor = self._processor
+            self._processor = None
+            if processor:
+                processor.destroy()
             return True
 
     GObject.type_register(TempoTransform)

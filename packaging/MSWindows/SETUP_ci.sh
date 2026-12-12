@@ -94,7 +94,10 @@ fi
 # openssl CLI: cert management tool — not needed, SSL libraries are bundled separately.
 
 # Remaining Python build deps; pip fallback for anything not yet ported.
-for x in mako markupsafe typing_extensions platformdirs pip keyring idna; do
+# fido2 and scramp: setup.py's win32 cx_Freeze external_includes requires
+# them unconditionally, so a missing module aborts the installer build —
+# hence the pip fallback instead of a plain skip.
+for x in mako markupsafe typing_extensions platformdirs pip keyring idna fido2 scramp; do
     $PACMAN ${XPKG}python-${x} || pip3 install "$x"
 done
 

@@ -114,6 +114,7 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
         self._substream_handlers.clear()
         self._pending_substreams.clear()
         self._substream_closed.clear()
+        self._substream_passthrough.clear()
         self._substream_target = None
 
     def connection_lost(self, exc) -> None:

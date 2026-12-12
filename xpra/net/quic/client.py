@@ -486,9 +486,26 @@ def _quic_connect(create_protocol, host: str, port: int, path: str, fast_open: b
                 asyncio.ensure_future(_watch_handshake(protocol, conn, CONNECT_TIMEOUT))
             return conn
         except asyncio.TimeoutError:
-            # the endpoint never answered: aioquic would keep retransmitting
-            # the ClientHello forever, so fail the connection attempt instead
             log(f"connection to {pretty_socket(addr)} timed out")
+            # the abandoned wait_connected waiter gets its exception set when
+            # the close completes: consume it, so asyncio does not log
+            # "Future exception was never retrieved"
+            waiter = protocol._connected_waiter
+            if waiter is not None:
+                def consume_waiter_exception(future):
+                    if not future.cancelled():
+                        future.exception()
+                waiter.add_done_callback(consume_waiter_exception)
+            # mirror aioquic's own connect() cleanup: stop the ClientHello
+            # retransmissions, let the close complete, release the socket
+            # (aioquic ignores a redundant close, asyncio an already closed
+            # transport)
+            protocol.close()
+            try:
+                await asyncio.wait_for(protocol.wait_closed(), timeout=5)
+            except asyncio.TimeoutError:
+                log("quic endpoint close did not complete in time")
+            transport.close()
             raise InitExit(ExitCode.CONNECTION_FAILED, "connection timed out") from None
         except Exception as e:
             log("connect()", exc_info=True)

@@ -388,7 +388,7 @@ class QuicDatagramTest(unittest.TestCase):
         sender.stream_write(b"stopped", STREAM_TYPE)
         assert sender.closed
         # the blocked reader sees EOF:
-        assert sender.read_queue.qsize() == 1
+        assert sender.read_queue.get_nowait() == b""
 
     def test_discard_datagrams(self):
         # `XPRA_QUIC_DATAGRAM_DROP_PCT` simulates datagram loss, the stream is not affected:

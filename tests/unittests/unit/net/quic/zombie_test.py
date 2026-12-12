@@ -76,11 +76,24 @@ class ImmediateLoop:
 
 
 class SilentEndpoint:
-    """ a loopback UDP socket that is bound but never read from """
+    """ a loopback UDP socket that is bound but never answered:
+    datagrams are counted and discarded, nothing is ever sent back """
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
+        self.sock.setblocking(False)
         self.addr = self.sock.getsockname()
+        self.datagrams = 0
+
+    def received(self) -> int:
+        while True:
+            try:
+                self.sock.recv(4096)
+            except BlockingIOError:
+                return self.datagrams
+            except OSError:
+                return self.datagrams
+            self.datagrams += 1
 
     def close(self):
         self.sock.close()
@@ -170,12 +183,16 @@ class ServerCleanupTest(unittest.TestCase):
             # other demux states that must not survive the connection:
             protocol._pending_substreams[8] = b"xp"
             protocol._substream_closed.add(12)
+            protocol._substream_passthrough.add(16)
+            assert protocol._substream_target is wsc
             protocol.quic_event_received(ConnectionTerminated(
                 error_code=0, frame_type=0, reason_phrase="idle timeout"))
             assert not protocol._handlers, protocol._handlers
             assert not protocol._substream_handlers, protocol._substream_handlers
             assert not protocol._pending_substreams, protocol._pending_substreams
             assert not protocol._substream_closed, protocol._substream_closed
+            assert not protocol._substream_passthrough, protocol._substream_passthrough
+            assert protocol._substream_target is None, protocol._substream_target
         asyncio.run(scenario())
 
     def test_healthy_quiet_connection_stays_open(self):
@@ -255,11 +272,11 @@ class WriteFailureTest(unittest.TestCase):
         compression.init_all()
 
     @staticmethod
-    def make_failing_connection():
+    def make_failing_connection(is_closing=False):
         from xpra.net.quic.connection import XpraQuicConnection
         conn = MagicMock()
         conn.quic_connection.get_next_available_stream_id.return_value = 8
-        conn.quic_connection.is_closing.return_value = False
+        conn.quic_connection.is_closing.return_value = is_closing
 
         def raise_write(*_args, **_kwargs):
             raise Exception("simulated write failure")
@@ -289,6 +306,64 @@ class WriteFailureTest(unittest.TestCase):
             # further writes on the dead connection are dropped, not raised:
             assert wsc.stream_write(b"more", "ping") == len(b"more")
 
+    def test_quic_closing_underneath_closes_and_unblocks_reader(self):
+        # the QUIC connection closed underneath (peer CONNECTION_CLOSE, idle
+        # timeout, H3 protocol error) while the wrapper is still open: the
+        # write must not be dropped silently, the wrapper must close and
+        # unblock its reader (nothing else would: the client side has no
+        # ConnectionTerminated cleanup handler)
+        wsc, conn = self.make_failing_connection(is_closing=True)
+        result: list = []
+        reader = Thread(target=lambda: result.append(wsc.read(1)), daemon=True)
+        reader.start()
+        sleep(0.5)
+        assert reader.is_alive()
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            assert wsc.stream_write(b"payload", "ping") == len(b"payload")
+        assert wsc.closed, "QUIC closing underneath did not close the wrapper"
+        # there is nothing left to close underneath:
+        assert conn.quic_connection.close.call_count == 0, conn.mock_calls
+        reader.join(timeout=5)
+        assert not reader.is_alive(), "reader still blocked after QUIC closed underneath"
+        assert result == [b""], result
+
+    def test_fatal_write_closes_underlying_quic_connection(self):
+        # once `closed` is True, the disconnect chain's close() skips
+        # send_close(): the fatal-write path must initiate the underlying
+        # QUIC closure itself, or the peer only notices on its own timeout
+        wsc, conn = self.make_failing_connection()
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            assert wsc.stream_write(b"payload", "ping") == len(b"payload")
+            assert wsc.closed
+            assert conn.quic_connection.close.call_count == 1, conn.mock_calls
+            # a further write on the dead connection must not close it again:
+            assert wsc.stream_write(b"more", "ping") == len(b"more")
+            assert conn.quic_connection.close.call_count == 1, conn.mock_calls
+
+    def test_substream_write_failure_closes_and_unblocks_reader(self):
+        from xpra.net.quic.connection import XpraQuicConnection
+        conn = MagicMock()
+        conn.quic_connection.get_next_available_stream_id.return_value = 8
+        conn.quic_connection.is_closing.return_value = False
+        wsc = XpraQuicConnection(conn, 0, lambda: None, "localhost", 14500)
+        with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+            assert wsc._allocate_substream("input")
+
+            def raise_substream_write(*_args, **_kwargs):
+                raise Exception("simulated substream write failure")
+            conn.quic_connection.send_stream_data.side_effect = raise_substream_write
+            result: list = []
+            reader = Thread(target=lambda: result.append(wsc.read(1)), daemon=True)
+            reader.start()
+            sleep(0.5)
+            assert reader.is_alive()
+            # must not raise, even though the underlying write did:
+            assert wsc.write_substream(b"payload", "keyboard-event") == len(b"payload")
+        assert wsc.closed, "substream write failure did not close the connection"
+        reader.join(timeout=5)
+        assert not reader.is_alive(), "reader still blocked after the substream write failure"
+        assert result == [b""], result
+
 
 @unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
 class ConnectTimeoutTest(unittest.TestCase):
@@ -307,20 +382,30 @@ class ConnectTimeoutTest(unittest.TestCase):
         silent = SilentEndpoint()
         outcome: list = []
         thread = Thread(target=self.attempt_connect, args=(silent, False, outcome), daemon=True)
-        with patch("xpra.scripts.picker.CONNECT_TIMEOUT", 2):
-            start = monotonic()
-            thread.start()
-            thread.join(timeout=15)
-            elapsed = monotonic() - start
-        assert not thread.is_alive(), \
-            f"non-fast-open connect did not respect CONNECT_TIMEOUT (still running after {elapsed:.1f}s)"
-        assert elapsed < 10, f"connect took {elapsed:.1f}s, unbounded?"
-        assert len(outcome) == 1, outcome
-        error = outcome[0]
-        assert isinstance(error, InitExit), error
-        assert error.status == ExitCode.CONNECTION_FAILED, error
-        assert "timed out" in str(error), error
-        silent.close()
+        try:
+            with patch("xpra.scripts.picker.CONNECT_TIMEOUT", 2):
+                start = monotonic()
+                thread.start()
+                thread.join(timeout=15)
+                elapsed = monotonic() - start
+            assert not thread.is_alive(), \
+                f"non-fast-open connect did not respect CONNECT_TIMEOUT (still running after {elapsed:.1f}s)"
+            assert elapsed < 10, f"connect took {elapsed:.1f}s, unbounded?"
+            assert len(outcome) == 1, outcome
+            error = outcome[0]
+            assert isinstance(error, InitExit), error
+            assert error.status == ExitCode.CONNECTION_FAILED, error
+            assert "timed out" in str(error), error
+            # the handshake was actually being attempted:
+            sent = silent.received()
+            assert sent > 1, f"no connection attempts seen ({sent} datagrams)"
+            # and the failed attempt is abandoned: nothing keeps sending
+            # once the connect gave up
+            sleep(3)
+            assert silent.received() == sent, \
+                f"{silent.received() - sent} datagrams sent after the connect failed"
+        finally:
+            silent.close()
 
     def test_fast_open_connect_times_out(self):
         # fast-open returns a connection immediately (the first write rides
@@ -329,18 +414,21 @@ class ConnectTimeoutTest(unittest.TestCase):
         silent = SilentEndpoint()
         outcome: list = []
         thread = Thread(target=self.attempt_connect, args=(silent, True, outcome), daemon=True)
-        with patch("xpra.scripts.picker.CONNECT_TIMEOUT", 2):
-            thread.start()
-            thread.join(timeout=15)
-        assert not thread.is_alive()
-        assert len(outcome) == 1, outcome
-        conn = outcome[0]
-        assert not isinstance(conn, Exception), conn
-        deadline = monotonic() + 15
-        while not conn.closed and monotonic() < deadline:
-            sleep(0.1)
-        assert conn.closed, "handshake watcher never closed the fast-open connection"
-        silent.close()
+        try:
+            with patch("xpra.scripts.picker.CONNECT_TIMEOUT", 2):
+                thread.start()
+                thread.join(timeout=15)
+            assert not thread.is_alive()
+            assert len(outcome) == 1, outcome
+            conn = outcome[0]
+            assert not isinstance(conn, Exception), conn
+            deadline = monotonic() + 15
+            while not conn.closed and monotonic() < deadline:
+                sleep(0.1)
+            assert conn.closed, "handshake watcher never closed the fast-open connection"
+            assert conn.error == ExitCode.CONNECTION_FAILED, conn.error
+        finally:
+            silent.close()
 
 
 def main():

@@ -11,8 +11,7 @@ from collections.abc import Callable, Sequence
 
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, DatagramReceived, H3Event
-from aioquic.h3.exceptions import H3Error
-from aioquic.quic.exceptions import QuicError, StreamStateError
+from aioquic.quic.exceptions import StreamStateError
 from aioquic.quic.packet import QuicErrorCode
 
 from xpra.exit_codes import ExitCode
@@ -159,6 +158,20 @@ class XpraQuicConnection(Connection):
         log.info("QUIC connection dead (%s): %s", reason, self)
         self.closed = True
         self.read_queue.put(b"")
+        # also tear down the underlying QUIC connection: the disconnect
+        # chain's close() skips send_close() now that `closed` is already
+        # True, and without this the peer only notices when its own
+        # transport times out. Nothing to do when QUIC closed underneath
+        # us (that is how we got here); aioquic ignores a redundant close.
+        def close_underlying() -> None:
+            try:
+                if not self.connection.quic_connection.is_closing():
+                    log(f"closing the underlying QUIC connection: {reason}")
+                    self.connection.quic_connection.close()
+                    self.transmit()
+            except Exception:
+                log("error closing the underlying QUIC connection", exc_info=True)
+        get_threaded_loop().call(close_underlying)
 
     def send_close(self, code=QuicErrorCode.NO_ERROR, reason="") -> None:
         # we just close the quic connection here
@@ -204,8 +217,16 @@ class XpraQuicConnection(Connection):
                     self.do_write(self.stream_id, data)
                 self.transmit()
             except Exception:
-                if self.closed or self.connection.quic_connection.is_closing():
+                if self.closed:
                     log(f"connection is already closed, packet {packet_type} dropped")
+                    return
+                if self.connection.quic_connection.is_closing():
+                    # the QUIC connection closed underneath (peer
+                    # CONNECTION_CLOSE, idle timeout, H3 protocol error):
+                    # no write failure to diagnose, the connection is dead
+                    # regardless, so surface it without a traceback
+                    log(f"quic connection is closing, packet {packet_type} dropped")
+                    self._close_dead_connection("quic connection closed underneath")
                     return
                 log(f"write failed for {packet_type} on stream {self.stream_id}", exc_info=True)
                 self._close_dead_connection(f"write failed: {packet_type}")
@@ -256,15 +277,21 @@ class XpraQuicConnection(Connection):
             try:
                 self.do_write_substream(stream_id, data)
                 self.transmit()
-            except (H3Error, QuicError) as e:
-                if isinstance(e, StreamStateError):
-                    # the raw QUIC stream cannot carry data anymore (never
-                    # opened, reset or stop-sent): retrying cannot help
-                    log(f"substream {stream_id} cannot send, packet {packet_type} dropped")
+            except StreamStateError:
+                # the raw QUIC stream cannot carry data anymore (never
+                # opened, reset or stop-sent): retrying cannot help
+                log(f"substream {stream_id} cannot send, packet {packet_type} dropped")
+                return
+            except Exception:
+                if self.closed or stream_id not in self._substream_ids:
+                    log(f"substream {stream_id} is gone, packet {packet_type} dropped")
                     return
-                if self.closed or stream_id not in self._substream_ids \
-                        or self.connection.quic_connection.is_closing():
-                    log(f"substream {stream_id} is gone or closing, packet {packet_type} dropped")
+                if self.connection.quic_connection.is_closing():
+                    # the QUIC connection closed underneath (peer
+                    # CONNECTION_CLOSE, idle timeout, H3 protocol error):
+                    # surface it without a write-failure traceback
+                    log(f"quic connection is closing, packet {packet_type} dropped")
+                    self._close_dead_connection("quic connection closed underneath")
                     return
                 log(f"write failed for {packet_type} on substream {stream_id}", exc_info=True)
                 self._close_dead_connection(f"write failed: {packet_type} on substream {stream_id}")

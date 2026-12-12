@@ -279,8 +279,12 @@ class WebSocketClient(XpraQuicConnectionProtocol):
             log(f"ignoring {type(event).__name__} for already-reset client substream {stream_id}")
             return
         handler = self._substream_map.get(stream_id)
-        if isinstance(event, StreamDataReceived) and event.data:
-            log.warn(f"Warning: unexpected {len(event.data)} bytes received on client substream {stream_id}")
+        if isinstance(event, StreamDataReceived):
+            if event.data:
+                log.warn(f"Warning: unexpected {len(event.data)} bytes received on client substream {stream_id}")
+            # an empty FIN is the peer closing the unused server->client half
+            # of the bidirectional substream: normal and harmless, the
+            # client->server direction stays usable
             return
         if isinstance(event, StreamReset):
             log.warn(f"Warning: client substream {stream_id} was reset by the peer")
@@ -288,6 +292,7 @@ class WebSocketClient(XpraQuicConnectionProtocol):
             self._substream_closed.add(stream_id)
             reason = "was reset by the peer"
         else:
+            assert isinstance(event, StopSendingReceived)
             # stop-sending only stops our sending direction: keep the handler
             # registered so any further events on this stream stay swallowed
             log(f"stop-sending received on client substream {stream_id}")

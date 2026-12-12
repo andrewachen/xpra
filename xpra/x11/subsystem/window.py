@@ -918,6 +918,7 @@ class SeamlessWindowServer(WindowServer):
                 # noinspection calling-non-callable
                 update(wid, window, force=True)
             return
+        was_shown = window.get_property("shown")
         self._window_mapped_at(proto, wid, window, (x, y, w, h))
         cp = {}
         if len(packet) >= 7:
@@ -926,12 +927,20 @@ class SeamlessWindowServer(WindowServer):
         self._set_client_properties(proto, wid, window, cp)
         if not self.server.ui_driver:
             self.server.set_ui_driver(ss)
-        if self.server.ui_driver == ss.uuid or not window.get_property("shown"):
+        if self.server.ui_driver == ss.uuid or not was_shown:
             if len(packet) >= 8:
                 state = packet.get_dict(7)
                 self._set_window_state(wid, window, state)
             geometry = self.client_clamp_window(proto, wid, window, x, y, w, h)
             self.client_configure_window(window, geometry)
+            if not was_shown and self._has_focus == wid:
+                # a window-focus packet for this window may have overtaken its
+                # map (they do not share a transport stream): focusing the
+                # still-hidden window silently failed (XSetInputFocus on an
+                # unviewable xid), so give the focus now that it is shown
+                focuslog("map: giving deferred focus to %#x", wid)
+                with xswallow:
+                    window.give_client_focus()
             if self.get_window_geometry(window)[2:4] == (w, h):
                 ss.record_client_size(wid, (w, h))
         self.refresh_window_area(window, 0, 0, w, h)

@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, DatagramReceived, H3Event
-from aioquic.h3.exceptions import H3Error
+from aioquic.h3.exceptions import H3Error, InvalidStreamStateError
 from aioquic.quic.exceptions import QuicError
 from aioquic.quic.packet import QuicErrorCode
 
@@ -231,16 +231,25 @@ class XpraQuicConnection(Connection):
             return len(data)
 
         def do_write() -> None:
-            # aioquic is not thread safe, this runs in the asyncio loop thread
-            if self.closed:
-                log(f"connection is already closed, packet {packet_type} dropped")
+            # aioquic is not thread safe, this runs in the asyncio loop thread.
+            # The substream may have been disabled since this write was queued
+            # (the peer reset it or sent stop-sending): drop rather than send
+            # on a dead stream.
+            if self.closed or stream_id not in self._substream_ids:
+                log(f"substream {stream_id} is gone, packet {packet_type} dropped")
                 return
             try:
                 self.do_write_substream(stream_id, data)
                 self.transmit()
-            except (H3Error, QuicError):
-                if self.closed or self.connection.quic_connection.is_closing():
-                    log(f"connection is already closed, packet {packet_type} dropped")
+            except (H3Error, QuicError) as e:
+                if isinstance(e, InvalidStreamStateError):
+                    # the stream cannot carry data anymore (never opened,
+                    # reset or stop-sent): retrying cannot help
+                    log(f"substream {stream_id} cannot send, packet {packet_type} dropped")
+                    return
+                if self.closed or stream_id not in self._substream_ids \
+                        or self.connection.quic_connection.is_closing():
+                    log(f"substream {stream_id} is gone or closing, packet {packet_type} dropped")
                     return
                 raise
 

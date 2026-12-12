@@ -290,8 +290,10 @@ class SocketProtocol:
         self.datagram_stats: dict[str, int] = {"received": 0, "invalid": 0, "dropped": 0}
         # QUIC substreams: data queued by `substream_read_queue_put` is parsed
         # by a dedicated thread with per-stream state (`SubstreamParseState`),
-        # so substream records cannot interleave with main stream parsing:
-        self._substream_read_queue: SimpleQueue[tuple[int, SizedBuffer] | None] = SimpleQueue()
+        # so substream records cannot interleave with main stream parsing.
+        # An entry with data=None evicts the stream's parse state
+        # (see `drop_substream_state`):
+        self._substream_read_queue: SimpleQueue[tuple[int, SizedBuffer | None] | None] = SimpleQueue()
         self._substream_parse_thread: Thread | None = None
         if hasattr(conn, "datagram_received"):
             # each datagram is a self-contained record, parsed and dispatched straight away:
@@ -1031,7 +1033,7 @@ class SocketProtocol:
                     # raw buffer on the dedicated QUIC substream,
                     # the framing decision was made when this packet was queued
                     # and must not be re-evaluated here:
-                    written = con.write_substream(buf)
+                    written = con.write_substream(buf, packet_type)
                 else:
                     written = con.write(buf, packet_type)
                 # example test code, for sending small chunks very slowly:

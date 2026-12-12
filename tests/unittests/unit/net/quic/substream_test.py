@@ -72,6 +72,23 @@ class ImmediateLoop:
         return f(*args)
 
 
+class DeferredLoop:
+    """ queues scheduled calls until run() is called, simulating a busy asyncio loop """
+    def __init__(self):
+        self.pending: list = []
+
+    def call(self, f, *args):
+        self.pending.append((f, args))
+
+    def sync(self, f, *args):
+        return f(*args)
+
+    def run(self):
+        while self.pending:
+            f, args = self.pending.pop(0)
+            f(*args)
+
+
 def data_sent_on(quic_mock, stream_id: int) -> list[bytes]:
     """the payloads a mocked QuicConnection was asked to send on a stream"""
     out = []
@@ -270,20 +287,25 @@ class WebsocketFramingTest(unittest.TestCase):
 class ClientResetTest(unittest.TestCase):
     """ the client consumes events on its own substreams and falls back to the main stream """
 
+    @staticmethod
+    def make_client():
+        from xpra.net.quic.client import WebSocketClient
+        config = QuicConfiguration(is_client=True, alpn_protocols=list(H3_ALPN))
+        quic = QuicConnection(configuration=config)
+        # initialize the connection state so transmit()/get_timer() work offline:
+        quic.connect(("127.0.0.1", 14500), now=0)
+        client = WebSocketClient(quic)
+        # no network transport in the test: stub the packet flush out
+        client.transmit = lambda: None
+        wsc = client.open("localhost", 14500, "/")
+        with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
+            wsc.enable_substreams()
+        sid = next(iter(wsc._substream_ids))
+        return quic, client, wsc, sid
+
     def test_own_substream_events_intercepted(self):
         async def scenario():
-            from xpra.net.quic.client import WebSocketClient
-            config = QuicConfiguration(is_client=True, alpn_protocols=list(H3_ALPN))
-            quic = QuicConnection(configuration=config)
-            # initialize the connection state so transmit()/get_timer() work offline:
-            quic.connect(("127.0.0.1", 14500), now=0)
-            client = WebSocketClient(quic)
-            # no network transport in the test: stub the packet flush out
-            client.transmit = lambda: None
-            wsc = client.open("localhost", 14500, "/")
-            with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
-                wsc.enable_substreams()
-            sid = next(iter(wsc._substream_ids))
+            quic, client, wsc, sid = self.make_client()
             assert client._substream_map.get(sid) is wsc
             # data on our own substream is consumed, H3 never sees it:
             with patch.object(client._http, "handle_event") as handle_event:
@@ -300,6 +322,40 @@ class ClientResetTest(unittest.TestCase):
             assert not wsc._use_substreams
             assert sid not in wsc._substream_ids
             assert not wsc.is_substream_packet("keyboard-event")
+        asyncio.run(scenario())
+
+    def test_empty_fin_does_not_disable_substream(self):
+        async def scenario():
+            quic, client, wsc, sid = self.make_client()
+            # the peer closes the unused server->client half of the
+            # bidirectional substream with an empty FIN:
+            with patch.object(client._http, "handle_event") as handle_event:
+                client.quic_event_received(StreamDataReceived(stream_id=sid, data=b"", end_stream=True))
+                handle_event.assert_not_called()
+            # the client->server direction is still writable:
+            assert wsc._use_substreams
+            assert sid in wsc._substream_ids
+            assert wsc.is_substream_packet("keyboard-event")
+            assert sid in client._substream_map
+        asyncio.run(scenario())
+
+    def test_pending_write_dropped_after_stop_sending(self):
+        async def scenario():
+            quic, client, wsc, sid = self.make_client()
+            loop = DeferredLoop()
+            record = b"\x50\x00\x00\x00\x00fake-record"
+            # queue a substream write, but the asyncio loop has not run it yet:
+            with patch("xpra.net.quic.connection.get_threaded_loop", lambda: loop):
+                assert wsc.write_substream(record, "keyboard-event") == len(record)
+            # before the write runs, the peer sends stop-sending:
+            # the sid is unregistered while the write is still pending
+            client.quic_event_received(StopSendingReceived(stream_id=sid, error_code=0))
+            assert sid not in wsc._substream_ids
+            # the queued write now executes: it must be dropped quietly,
+            # no exception may escape on the asyncio loop
+            with patch.object(quic, "send_stream_data") as send_stream_data:
+                loop.run()
+            assert send_stream_data.call_count == 0, send_stream_data.call_args_list
         asyncio.run(scenario())
 
 
@@ -379,6 +435,81 @@ class FramingRoutingTest(unittest.TestCase):
             memoryview_to_bytes(i) for i in items
         ]
         conn.send_data.assert_not_called()
+
+
+@unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
+class SubstreamParseStateTest(unittest.TestCase):
+    """ the substream parse loop: eviction marker and fatal-error exit """
+
+    @classmethod
+    def setUpClass(cls):
+        unittest.TestCase.setUpClass()
+        packet_encoding.init_all()
+        compression.init_all()
+
+    def make_proto(self):
+        from xpra.net.websockets.protocol import WebSocketProtocol
+        received: list = []
+        proto = WebSocketProtocol(MagicMock(), lambda p, packet: received.append(packet))
+        proto.enable_default_encoder()
+        return proto, received, proto._encoder
+
+    def run_loop(self, proto):
+        thread = Thread(target=proto.do_substream_parse_loop, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive(), "substream parse thread did not exit"
+
+    def test_drop_substream_state_evicts_pending(self):
+        proto, received, encoder = self.make_proto()
+        complete = make_record(encoder, Packet("ping", 7))
+        partial = complete[:10]  # an incomplete record, its rest never arrives
+        queue = proto._substream_read_queue
+        thread = Thread(target=proto.do_substream_parse_loop, daemon=True)
+        thread.start()
+        queue.put((4, partial))
+        proto.drop_substream_state(4)  # the eviction marker
+        queue.put((4, complete))
+        queue.put(None)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        # the complete record must parse from a FRESH state: without the
+        # eviction, the parser would try to complete the stale partial
+        # record with it and the packet would be lost
+        assert [p.get_type() for p in received] == ["ping"], received
+
+    def test_fatal_error_exits_parse_loop(self):
+        proto, received, encoder = self.make_proto()
+        queue = proto._substream_read_queue
+        good = make_record(encoder, Packet("ping", 8))
+        thread = Thread(target=proto.do_substream_parse_loop, daemon=True)
+        thread.start()
+        # an invalid packet header byte is a fatal protocol error:
+        queue.put((4, b"X" + b"\x00" * 16))
+        queue.put((4, good))  # must never be parsed: the loop exited
+        queue.put(None)       # (would be consumed by a still-running loop)
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert received == [], received
+
+    def test_parse_substream_record_returns(self):
+        proto, _received, encoder = self.make_proto()
+        from xpra.net.protocol.socket_handler import HEADER_SIZE, SubstreamParseState
+        state = SubstreamParseState()
+        # empty: need more data
+        assert proto.parse_substream_record(state) is False
+        # a valid header (from a real record) but no payload yet: need more data
+        record = make_record(encoder, Packet("ping", 1))
+        state.pending += record[:HEADER_SIZE]
+        assert proto.parse_substream_record(state) is False
+        # an invalid header char is fatal:
+        state2 = SubstreamParseState()
+        state2.pending += b"X" + b"\x00" * 15
+        assert proto.parse_substream_record(state2) is None
+        # a valid header char with invalid flags is fatal too:
+        state3 = SubstreamParseState()
+        state3.pending += pack_header(0xff, 0, 0, 10) + b"\x00" * 10
+        assert proto.parse_substream_record(state3) is None
 
 
 @unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
@@ -839,9 +970,18 @@ class ServerDemuxTest(unittest.TestCase):
             assert len(pointers) == 3, pointers
             assert [p[1] for p in pointers] == [0, 1, 2], pointers
 
-            # clean shutdown: the parser threads must exit and be joinable
-            proto.close()
-            assert proto.wait_for_io_threads_exit(timeout=5)
+            # clean shutdown: this QUIC connection never completed a
+            # handshake, nothing can send on it and both close paths send
+            # (the ws close frame, the H3 :status trailer). The H3 layer
+            # checks the QUIC stream state before handing over the data,
+            # so stub both; any write that still races through is dropped
+            # by the write path's closed/invalid-state guards:
+            quic_connection = wsc.connection.quic_connection
+            with patch.object(quic_connection, "can_send_stream_data", lambda stream_id: True), \
+                    patch.object(quic_connection, "send_stream_data"):
+                wsc.close()
+                proto.close()
+                assert proto.wait_for_io_threads_exit(timeout=5)
             parse_thread.join(timeout=5)
             assert not parse_thread.is_alive()
         asyncio.run(scenario())

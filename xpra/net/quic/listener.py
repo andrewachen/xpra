@@ -448,28 +448,35 @@ def listen_quic(sock, xpra_server, socket_options: dict) -> Callable[[], None]:
         try:
             r = await do_listen(sock, xpra_server, cert, key, retry)
         except Exception:
-            xpra_server.remove_pending_quic_configuration(pending_entry)
-            pending_entry = None
+            if pending_entry is not None:
+                xpra_server.remove_pending_quic_configuration(pending_entry)
+                pending_entry = None
             raise
         if r is None:
-            xpra_server.remove_pending_quic_configuration(pending_entry)
-            pending_entry = None
+            if pending_entry is not None:
+                xpra_server.remove_pending_quic_configuration(pending_entry)
+                pending_entry = None
             return
         endpoint, configuration, ticket_store = r
         if closing:
             # cleanup already ran: close the fresh endpoint, never register
             close_endpoint()
             return
+        # promote FIRST, so there is no window where the loaded material is
+        # invisible to the registry: a reload-ssl that snapshots after the
+        # promotion sees the live entry and queues its swap through this
+        # loop — behind this startup, which has not yielded yet — while a
+        # reload that snapshots before it sees the pending entry (a listener
+        # that is still starting) instead of a false "nothing to reload"
+        xpra_server.promote_quic_configuration(pending_entry, configuration, ticket_store, t.loop)
+        pending_entry = None
+        registered = True
         # the endpoint is live and we are still on the listener loop without
         # having yielded: no handshake can have started, so re-checking the
         # disk material here (hot-swapping it if it drifted while we were
         # starting) means no client ever completes a handshake under stale
-        # material, however reload-ssl overlapped this startup
+        # material, whatever reload-ssl overlapped this startup
         refresh_quic_certificate(configuration, ticket_store, cert, key)
-        xpra_server.remove_pending_quic_configuration(pending_entry)
-        pending_entry = None
-        xpra_server.add_quic_configuration(cert, key, configuration, ticket_store, t.loop)
-        registered = True
 
     def cleanup() -> None:
         t.call(close_endpoint)

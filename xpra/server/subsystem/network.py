@@ -130,10 +130,10 @@ class NetworkServer(StubSubsystem):
         self.unix_socket_paths: list[str] = []
         self.touch_timer: int = 0
         # live QUIC listener certificates, for the reload-ssl control command:
-        # (cert_path, key_path, QuicConfiguration, SessionTicketStore, loop)
+        # (cert_path, key_path, QuicConfiguration, TicketGenerationGate, loop)
         # where the last three are None for a listener that is still starting
         # (add_pending_quic_configuration); QuicConfiguration and
-        # SessionTicketStore are only available when aioquic is installed,
+        # TicketGenerationGate are only available when aioquic is installed,
         # hence Any; the registry never imports aioquic.
         self.quic_certificates: list[tuple[str, str, Any, Any, Any]] = []
         self.quic_certificates_lock = threading.Lock()
@@ -319,6 +319,22 @@ class NetworkServer(StubSubsystem):
                 e for e in self.quic_certificates if e is not entry
             ]
 
+    def promote_quic_configuration(self, pending_entry, configuration, ticket_store, loop) -> None:
+        """
+        Replace a pending entry with its live entry under ONE lock
+        acquisition: a concurrent reload-ssl sees either the pending entry
+        (a listener is still starting) or the live one (it can be reloaded),
+        never a gap where the loaded material is invisible to the registry.
+        """
+        cert, key = pending_entry[0], pending_entry[1]
+        live = (cert, key, configuration, ticket_store, loop)
+        netlog("promote_quic_configuration(%s, %s)", pending_entry, configuration)
+        with self.quic_certificates_lock:
+            self.quic_certificates = [
+                *(e for e in self.quic_certificates if e is not pending_entry),
+                live,
+            ]
+
     def control_command_reload_ssl(self) -> str:
         netlog("control_command_reload_ssl()")
         # hold for the whole validate+apply so concurrent commands cannot
@@ -330,16 +346,28 @@ class NetworkServer(StubSubsystem):
         with self.quic_certificates_lock:
             snapshot = list(self.quic_certificates)
         live = [entry for entry in snapshot if entry[2] is not None]
-        still_starting = len(snapshot) - len(live)
+        still_starting = [entry for entry in snapshot if entry[2] is None]
         if not live:
-            msg = ("no QUIC listeners with a cached SSL certificate"
-                   " (TCP sockets re-read the certificate for each connection)")
-            if still_starting:
-                # listeners that are still starting re-check the disk
-                # certificate material themselves before they serve
-                msg += ("; %d listener(s) still starting will re-check"
-                        " the certificate before serving" % still_starting)
-            return msg
+            if not still_starting:
+                return ("no QUIC listeners with a cached SSL certificate"
+                        " (TCP sockets re-read the certificate for each connection)")
+            # listeners that are still starting re-check the disk certificate
+            # material themselves before they serve — but never claim success
+            # while a starting listener's files are corrupt or invalid:
+            from xpra.net.control.common import ControlError
+            from xpra.net.quic.listener import validate_certificate_files
+            errors = []
+            for cert, key, *_ in still_starting:
+                try:
+                    validate_certificate_files(cert, key)
+                except ValueError as e:
+                    errors.append(str(e))
+            if errors:
+                raise ControlError("; ".join(errors))
+            return ("no QUIC listeners with a cached SSL certificate"
+                    " (TCP sockets re-read the certificate for each connection)"
+                    "; %d listener(s) still starting will re-check"
+                    " the certificate before serving" % len(still_starting))
         from xpra.net.control.common import ControlError
         from xpra.net.quic.listener import (
             apply_quic_certificate,

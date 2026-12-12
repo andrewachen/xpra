@@ -226,11 +226,15 @@ class TestRefreshQuicCertificate(unittest.TestCase):
             new_cert = x509.load_pem_x509_certificate(f.read())
         configuration = self._configuration_from(cert1_path, key1_path)
         gate = TicketGenerationGate(SessionTicketStore())
+        generation_before = gate.generation
+        gate.store.add(make_session_ticket(b"pre-existing"))
 
         refresh_quic_certificate(configuration, gate, cert2_path, key2_path)
 
         assert configuration.certificate == new_cert
-        # the swap cleared the ticket store through the gate:
+        # the swap advanced the generation and cleared the ticket store
+        # through the gate:
+        assert gate.generation == generation_before + 1
         assert gate.store.tickets == {}
 
         # re-checking unchanged files changes nothing:
@@ -252,6 +256,85 @@ class TestRefreshQuicCertificate(unittest.TestCase):
 
         assert configuration.certificate is current
         assert gate.store.tickets == {}
+
+
+@unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
+class TestPromoteQuicConfiguration(unittest.TestCase):
+    """
+    The registry must never have a window where a listener that has loaded
+    its material is in neither the pending nor the live state: promotion is
+    one atomic registry transition, and reload-ssl must see (and be able to
+    reload) a listener as soon as it is promoted.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="xpra-reload-ssl-")
+        from xpra.server.subsystem.network import NetworkServer
+        self.ns = NetworkServer()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _live_listener(self, name="p256"):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from aioquic.quic.configuration import QuicConfiguration
+        from xpra.net.quic.listener import TicketGenerationGate
+        from xpra.net.quic.session_ticket_store import SessionTicketStore
+        cert_path, key_path = generate_pair(self.tmpdir, name, ec.SECP256R1)
+        configuration = QuicConfiguration(is_client=False)
+        configuration.load_cert_chain(cert_path, key_path)
+        gate = TicketGenerationGate(SessionTicketStore())
+        pending = self.ns.add_pending_quic_configuration(cert_path, key_path)
+        return pending, configuration, gate
+
+    def test_promote_replaces_pending_atomically(self):
+        pending, configuration, gate = self._live_listener()
+        assert self.ns.quic_certificates == [pending]
+        assert pending[2] is None
+
+        self.ns.promote_quic_configuration(pending, configuration, gate, None)
+
+        # exactly one entry, the live one, sharing the pending entry's paths:
+        assert len(self.ns.quic_certificates) == 1
+        live = self.ns.quic_certificates[0]
+        assert live[0] == pending[0]
+        assert live[1] == pending[1]
+        assert live[2] is configuration
+        assert live[3] is gate
+
+    def test_reload_sees_promoted_listener(self):
+        pending, configuration, gate = self._live_listener()
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            # the promoted listener must be visible to reload-ssl, which
+            # applies to it through its (real) loop:
+            self.ns.promote_quic_configuration(pending, configuration, gate, loop)
+            message = self.ns.control_command_reload_ssl()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join()
+            loop.close()
+        assert "reloaded" in message
+        assert pending[0] in message
+
+    def test_reload_validates_pending_files_before_success(self):
+        # a pending listener with unreadable files must not produce a
+        # success message: surface the validation error instead
+        self.ns.add_pending_quic_configuration("/nonexistent/cert.pem", "/nonexistent/key.pem")
+        from xpra.net.control.common import ControlError
+        with self.assertRaises(ControlError) as cm:
+            self.ns.control_command_reload_ssl()
+        assert "failed to load" in str(cm.exception)
+
+    def test_reload_reports_still_starting(self):
+        pending, _, _ = self._live_listener()
+        assert pending[2] is None
+        message = self.ns.control_command_reload_ssl()
+        assert "no QUIC listeners with a cached SSL certificate" in message
+        assert "still starting" in message
 
 
 def main():

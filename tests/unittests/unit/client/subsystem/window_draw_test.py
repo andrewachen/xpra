@@ -23,6 +23,7 @@ class Draw(WindowDraw):
         self.window = window
         self._draw_counter = 0
         self.pixel_counter = deque(maxlen=100)
+        self.video_decode_times = deque(maxlen=100)
         self.acks = []
 
     def get_window(self, _wid):

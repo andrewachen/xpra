@@ -40,3 +40,9 @@ class SessionTicketStore:
 
     def pop(self, label: bytes) -> SessionTicket | None:
         return self.tickets.pop(label, None)
+
+    def clear(self) -> None:
+        """Drop every ticket: used when the server certificate is reloaded,
+        since resumed handshakes skip certificate verification and would
+        otherwise bypass the renewed certificate."""
+        self.tickets.clear()

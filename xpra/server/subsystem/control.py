@@ -9,7 +9,7 @@ from xpra.util.objects import typedict
 from xpra.util.parsing import str_to_bool
 from xpra.util.str_fn import csv
 from xpra.net.common import Packet, PacketElement, packet_handler
-from xpra.net.control.common import ControlCode, parse_boolean_value
+from xpra.net.control.common import ArgsControlCommand, ControlCode, parse_boolean_value
 from xpra.server.common import get_sources_by_type
 from xpra.server.subsystem.stub import StubSubsystem
 from xpra.net.packet_type import CONTROL_REQUEST, HELLO
@@ -41,6 +41,12 @@ class ControlHandler(StubSubsystem):
                           validation=[parse_boolean_value])
         self.args_control("client-readonly", "set readonly state for client(s)", min_args=2, max_args=2,
                           validation=[str, parse_boolean_value])
+        # `reload-ssl` is owned by the `network` subsystem, which keeps the
+        # registry of live QUIC listener certificates:
+        if network := self.get_subsystem("network"):
+            self.add_control_command("reload-ssl", ArgsControlCommand(
+                "reload-ssl", "reload the SSL certificate and key from disk",
+                run=network.control_command_reload_ssl, max_args=0))
 
     def add_default_control_commands(self) -> None:
         # for things that can take longer:

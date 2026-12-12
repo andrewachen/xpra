@@ -877,7 +877,8 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         # jitter is measured in the audio subprocess (AudioSink.add_data),
         # which sees every packet regardless of the transport path:
         if self.av_sync and self.server_av_sync:
-            qinfo = typedict(ss.get_info()).dictget("queue")
+            sinfo = typedict(ss.get_info())
+            qinfo = sinfo.dictget("queue")
             queue_used = typedict(qinfo or {}).intget("cur", -1)
             if queue_used < 0:
                 return
@@ -888,9 +889,14 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
                 avsynclog("server audio sync: sending updated queue.used=%i (was %s)",
                           queue_used, (self.queue_used_sent or "unset"))
                 self.queue_used_sent = queue_used
-                v = queue_used + self.av_sync_delta
-                if self.av_sync_delta:
-                    avsynclog(" adjusted value=%i with sync delta=%i", v, self.av_sync_delta)
+                # audio buffered in the rtpjitterbuffer sits ahead of the queue
+                # and is invisible to queue.cur — add its latency so the
+                # server's av-sync offset accounts for the total audio delay:
+                jb = typedict(sinfo.dictget("jitterbuffer") or {})
+                v = queue_used + self.av_sync_delta + jb.intget("latency", 0)
+                if self.av_sync_delta or jb.intget("latency", 0):
+                    avsynclog(" adjusted value=%i with sync delta=%i, jitterbuffer latency=%i",
+                              v, self.av_sync_delta, jb.intget("latency", 0))
                 self.send_audio_sync(v)
 
     def old_sink_sequence(self, seq: int) -> bool:

@@ -316,6 +316,7 @@ class AudioSink(AudioPipeline):
         if rtp_caps_str and self.src:
             Gst = gi_import("Gst")
             self.src.set_property("caps", Gst.Caps.from_string(rtp_caps_str))
+        self.setup_jitter_probe()
         if self.queue:
             if QUEUE_SILENT:
                 self.queue.set_property("silent", False)
@@ -674,10 +675,13 @@ class AudioSink(AudioPipeline):
         if self.jitterbuffer:
             stats = self.jitterbuffer.get_property("stats")
             info["jitterbuffer"] = {
+                "latency": self.jitterbuffer.get_property("latency"),
+            }
+            info["jitterbuffer"].update({
                 key.replace("num-", ""): stats.get_value(key)
                 for key in ("num-pushed", "num-lost", "num-late", "num-duplicates")
                 if stats.has_field(key)
-            }
+            })
         info["sink"] = self.get_element_properties(
             self.sink,
             "buffer-time", "latency-time",
@@ -702,6 +706,42 @@ class AudioSink(AudioPipeline):
             log("pipeline is %s, dropping buffer", self.state)
             return False
         return True
+
+    def setup_jitter_probe(self) -> None:
+        """RTP mode: measure jitter downstream of `rtpjitterbuffer`.
+
+        Locked decision (master-achen migration, Task 5): the rtpjitterbuffer
+        latency stays fixed (XPRA_AUDIO_RTP_LATENCY, default 60ms) and the
+        NetEQ-style controller adapts the downstream queue instead. Jitter is
+        therefore measured POST-jitterbuffer, so the histogram only sees the
+        jitter the jitterbuffer does NOT absorb — lateness beyond its latency.
+        The jitterbuffer's latency is accounted for separately: it is added to
+        the av-sync accounting in the audio client (`do_process_data`).
+        On ordered-stream transports there is no jitterbuffer and the
+        measurement runs off the packet metadata timestamps instead
+        (`_measure_jitter` from `add_data`).
+        """
+        if not (self.jitterbuffer and self.queue):
+            return
+        Gst = gi_import("Gst")
+        pad = self.queue.get_static_pad("sink")
+        if pad:
+            pad.add_probe(Gst.PadProbeType.BUFFER, self.queue_jitter_probe, Gst.PadProbeReturn.OK)
+
+    def queue_jitter_probe(self, _pad, info, _user_data) -> int:
+        """Compare buffer arrival spacing against the post-jitterbuffer PTS spacing.
+
+        The jitterbuffer releases buffers on schedule; a packet that arrived
+        too late to be released on time is pushed as soon as it does arrive,
+        so the arrival-vs-PTS spacing difference is the jitter that the
+        jitterbuffer could not absorb (and that our downstream queue must).
+        """
+        Gst = gi_import("Gst")
+        buf = info.get_buffer()
+        if buf is None or buf.pts == Gst.CLOCK_TIME_NONE:
+            return Gst.PadProbeReturn.OK
+        self._measure_delay(buf.pts // 1_000_000, monotonic())
+        return Gst.PadProbeReturn.OK
 
     def _measure_jitter(self, metadata: dict) -> None:
         """Measure inter-arrival jitter from packet timestamps.
@@ -746,7 +786,11 @@ class AudioSink(AudioPipeline):
     def add_data(self, data: bytes, metadata: dict, packet_metadata=()) -> None:
         if not self.can_push_buffer():
             return
-        self._measure_jitter(metadata)
+        if not self.jitterbuffer:
+            # RTP mode measures post-jitterbuffer via the queue pad probe
+            # (see `setup_jitter_probe`); measuring here as well would
+            # double-count the jitter the jitterbuffer absorbs:
+            self._measure_jitter(metadata)
         data = uncompress_data(data, metadata)
         for x in packet_metadata:
             self.do_add_data(x, {})

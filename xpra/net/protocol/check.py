@@ -66,7 +66,7 @@ def walk_packet(data, track_path: bool) -> tuple[str, tuple | None]:
             if len(value) > MAX_PACKET_TEXT_SIZE:
                 return f"packet string is too large: {len(value)} characters", path
             continue
-        if isinstance(value, (bytes, memoryview, int, bool)):
+        if isinstance(value, (bytes, memoryview, int, bool, float)):
             continue
         if value is None:
             return "packet contains a None value", path

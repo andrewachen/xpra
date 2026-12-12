@@ -42,8 +42,14 @@ class TestVerifyPacket(unittest.TestCase):
         with patch("xpra.net.protocol.check.MAX_PACKET_TEXT_SIZE", 3):
             self.assertIn("string", packet_structure_error(Packet("test", "1234")))
 
+    def test_float_values_are_valid(self):
+        # floats are immutable primitives (audio tempo/jitter stats and QUIC
+        # congestion stats travel in packets):
+        assert packet_structure_error(Packet("test", [1.5])) == ""
+        assert packet_structure_error(Packet("info-response", {"queue": {"tempo": 1.025}})) == ""
+
     def test_unsupported_nested_type(self):
-        self.assertIn("unsupported", packet_structure_error(Packet("test", [1.5])))
+        self.assertIn("unsupported", packet_structure_error(Packet("test", [{"a", "b"}])))
 
     def test_aliased_container(self):
         shared = [1]
@@ -53,7 +59,7 @@ class TestVerifyPacket(unittest.TestCase):
     def test_error_path(self):
         error = packet_structure_error(Packet("info", {"xvfb": {"use-display": None}}))
         self.assertEqual(error, "packet contains a None value at packet[1]['xvfb']['use-display']")
-        error = packet_structure_error(Packet("test", 1, [2, 1.5]))
+        error = packet_structure_error(Packet("test", 1, [2, {"a", "b"}]))
         self.assertTrue(error.endswith(" at packet[2][1]"), error)
         error = packet_structure_error(Packet("test", {None: 1}))
         self.assertTrue(error.endswith(" at packet[1].key(None)"), error)

@@ -39,6 +39,10 @@ docker run --rm \
         set -e
         cp -a /xpra /tmp/build 2>/dev/null || true
         cd /tmp/build
+        # Drop the host checkout's build/ tree: it can contain extension
+        # modules built by a foreign (or stale) Python — shipping them
+        # would break the deployed runtime while the build reports success.
+        rm -rf build
         CFLAGS="-march=native -O2" python3 setup.py build_ext \
             -j "$(nproc)" \
             --with-nvidia \

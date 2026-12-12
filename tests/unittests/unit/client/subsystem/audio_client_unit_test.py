@@ -510,6 +510,24 @@ class TestUpdateAvSyncTarget(unittest.TestCase):
         # jitter controller is unaffected):
         sink.set_av_sync_target.assert_not_called()
 
+    def test_disabling_av_sync_clears_sent_target(self):
+        # runtime toggle (tray menu) to --av-sync=no must clear the
+        # video-derived target already sent to the subprocess — the early
+        # return must not freeze the stale nonzero target:
+        x = _make_client(av_sync=True, server_av_sync=True)
+        sink = _make_av_sync_client(x)
+        x.get_subsystem = lambda name: WindowStatsStub(mean=30.0, stddev=5.0) if name == "window" else None
+        x._update_av_sync_target()
+        # runtime toggle off:
+        x.av_sync = False
+        x._update_av_sync_target()
+        calls = [c.args[0] for c in sink.set_av_sync_target.call_args_list]
+        assert calls == [15, 0], f"stale video target not cleared: {calls}"
+        # and it must not re-send the zero on every subsequent tick:
+        x._update_av_sync_target()
+        calls = [c.args[0] for c in sink.set_av_sync_target.call_args_list]
+        assert calls == [15, 0], f"zero target re-sent every tick: {calls}"
+
 
 class TestJitterbufferLatencyAccounting(unittest.TestCase):
     """ the server's av-sync offset must include audio held in the rtpjitterbuffer """

@@ -103,7 +103,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
     Utility mixin for clients that handle audio
     """
     __slots__ = (
-        "_av_sync_timer", "_last_pitch_status", "_pitch_logged", "_remote_machine_id",
+        "_av_sync_target_sent", "_av_sync_timer", "_last_pitch_status", "_pitch_logged", "_remote_machine_id",
         "audio_echo_timeout_start", "audio_keepalive_check_timer", "audio_sink",
         "audio_keepalive_stale_warning", "audio_keepalive_timer", "audio_remote_keepalive", "av_sync",
         "av_sync_delta", "datagram", "device_restart_delay", "device_restart_timer", "in_bytecount", "latest_audio_timestamp", "latest_echoed_audio_timestamp",
@@ -160,6 +160,9 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         # latency); None until the first one goes out:
         self.queue_used_sent: int | None = None
         self.wants_capabilities = False            # flag indicating that the server wants 'audio-capabilities'
+        # last video-derived target sent to the sink subprocess (0 = none);
+        # used to clear it when av-sync is toggled off at runtime:
+        self._av_sync_target_sent: int = 0
         self._av_sync_timer: int = 0
         self._pitch_logged: bool = False
         self._last_pitch_status: str = ""
@@ -615,6 +618,13 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
         # decode stats live on the `window` subsystem (master composes
         # subsystems as separate objects, unlike the fork's mixin layout):
         if not self.av_sync:
+            # av-sync disabled (at startup or via the runtime tray toggle):
+            # clear a video-derived target sent earlier, otherwise it stays
+            # frozen in the subprocess; the subprocess's jitter controller
+            # is independent and keeps running:
+            if self._av_sync_target_sent:
+                ss.set_av_sync_target(0)
+                self._av_sync_target_sent = 0
             return True
         window = self.get_subsystem("window")
         if window is None:
@@ -658,6 +668,7 @@ class AudioClient(AudioKeepaliveMixin, StubClientSubsystem):
                   qi.intget("underruns"), qi.intget("overruns"),
                   tempo, extra)
         ss.set_av_sync_target(int(av_component))
+        self._av_sync_target_sent = int(av_component)
         return True
 
     def sink_bitrate_changed(self, sink, bitrate: int) -> None:

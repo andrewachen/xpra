@@ -386,15 +386,21 @@ class AudioSink(AudioPipeline):
             significant_increase = self.av_sync_target > prev_target + AV_SYNC_MAX_STEP_MS
             if (first_target or significant_increase) and self.queue and self.level_lock.acquire(False):
                 try:
-                    if first_target:
+                    if first_target and self.tempo_element:
+                        # zeroing min-threshold is a tempo-mode move:
+                        # PreemptiveExpand needs a drainable queue. Without a
+                        # tempo element legacy refill owns the threshold.
                         self.queue.set_property("min-threshold-time", 0)
                     # same combined target the tick uses: the video-derived
                     # component must not shrink the jitter controller's queue:
-                    effective_target = max(self.av_sync_target, self._compute_jitter_target())
-                    target_max = effective_target + AV_SYNC_HEADROOM_MS
+                    jitter_target = self._compute_jitter_target()
+                    self._jitter_target = jitter_target
+                    effective_target = max(self.av_sync_target, jitter_target)
+                    target_max = max(effective_target + AV_SYNC_HEADROOM_MS,
+                                     self._queue_floor_ms())
                     self.queue.set_property("max-size-time", target_max * MS_TO_NS)
                     gstlog("av_sync: jump max-size-time=%i (target=%i, jitter=%i, prev=%i)",
-                           target_max, self.av_sync_target, self._jitter_target, prev_target)
+                           target_max, self.av_sync_target, jitter_target, prev_target)
                 finally:
                     self.level_lock.release()
             if self.av_sync_timer == 0:
@@ -426,14 +432,17 @@ class AudioSink(AudioPipeline):
         self._jitter_target = self._compute_jitter_target()
         effective_target = max(self.av_sync_target, self._jitter_target)
         current_max = self.queue.get_property("max-size-time") // MS_TO_NS
-        target_max = effective_target + AV_SYNC_HEADROOM_MS
+        # while legacy refill is active the queue's live min-threshold must
+        # stay strictly below max-size-time (see `_queue_floor_ms`):
+        target_max = max(effective_target + AV_SYNC_HEADROOM_MS, self._queue_floor_ms())
         # asymmetric: always grow (no dead band), only shrink past dead band:
         if current_max < target_max:
             new_max = target_max
         elif current_max - target_max >= AV_SYNC_DEAD_BAND_MS:
             max_correction = max(-AV_SYNC_MAX_STEP_MS, min(AV_SYNC_MAX_STEP_MS,
                                                             (current_max - target_max) * AV_SYNC_GAIN))
-            new_max = max(AV_SYNC_HEADROOM_MS, int(current_max - max_correction))
+            new_max = max(AV_SYNC_HEADROOM_MS, self._queue_floor_ms(),
+                          int(current_max - max_correction))
         else:
             new_max = current_max
         if new_max != current_max and self.level_lock.acquire(False):
@@ -567,6 +576,46 @@ class AudioSink(AudioPipeline):
         self.overruns += 1
         return True
 
+    def _queue_floor_ms(self) -> int:
+        """Lowest max-size-time the controller may set while legacy refill is active.
+
+        Without a tempo element, `set_min_level` still runs and needs the
+        min/max gap master's refill semantics guarantee (mst >= mtt + 50,
+        with UNDERRUN_MIN_LEVEL of refill headroom). Letting the controller
+        shrink max-size-time below that makes min-threshold-time go negative
+        (a guint64 TypeError) or starves the refill.
+        """
+        if self.tempo_element or not self.refill:
+            return 0
+        floor = UNDERRUN_MIN_LEVEL + 50
+        if self.queue:
+            qmin = self.queue.get_property("min-threshold-time") // MS_TO_NS
+            floor = max(floor, qmin + 50)
+        return floor
+
+    def _ready_for_jitter_controller(self) -> bool:
+        """Take over queue buffering from legacy refill for the controller.
+
+        With a tempo element the queue must be able to drain for
+        PreemptiveExpand, so refill's min-threshold must not hold audio
+        back. Returns False if the level lock was contended: the caller
+        must defer starting the controller until the clear actually
+        succeeded, otherwise the threshold is stuck (the controller's
+        first tick gates set_min_level).
+        """
+        if not self.queue or not self.tempo_element:
+            return True
+        if not self.level_lock.acquire(False):
+            gstlog("jitter controller takeover deferred: level lock busy")
+            return False
+        try:
+            self.queue.set_property("min-threshold-time", 0)
+            self.refill = False
+            self.last_min_update = monotonic()
+        finally:
+            self.level_lock.release()
+        return True
+
     def set_min_level(self) -> None:
         if self.tempo_element and (self.av_sync_target > 0 or self._jitter_target > 0):
             # with a tempo element the controller owns buffering and
@@ -588,7 +637,9 @@ class AudioSink(AudioPipeline):
             # so we cannot go higher than mst-50:
             mst = self.queue.get_property("max-size-time") // MS_TO_NS
             mrange = max(lrange + 100, UNDERRUN_MIN_LEVEL)
-            mtt = min(mst - 50, mrange)
+            # min-threshold-time is a guint64 property: a negative value
+            # raises TypeError from GstQueue and would abort the caller:
+            mtt = max(0, min(mst - 50, mrange))
             gstlog("set_min_level mtt=%3i, max-size-time=%3i, lrange=%s, mrange=%s (UNDERRUN_MIN_LEVEL=%s)",
                    mtt, mst, lrange, mrange, UNDERRUN_MIN_LEVEL)
         else:
@@ -819,15 +870,8 @@ class AudioSink(AudioPipeline):
                 if 0 < qmin < clt:
                     self.refill = False
         # start the av sync timer if jitter data is ready but no external target set it:
-        if self.av_sync_timer == 0 and self._delay_histogram.count >= JITTER_MIN_SAMPLES:
-            if self.tempo_element and self.queue and self.level_lock.acquire(False):
-                # jitter controller takeover with tempo: the queue must be
-                # able to drain for PreemptiveExpand, so legacy refill's
-                # min-threshold must not hold audio back:
-                try:
-                    self.queue.set_property("min-threshold-time", 0)
-                finally:
-                    self.level_lock.release()
+        if self.av_sync_timer == 0 and self._delay_histogram.count >= JITTER_MIN_SAMPLES \
+                and self._ready_for_jitter_controller():
             self.av_sync_timer = GLib.timeout_add(AV_SYNC_INTERVAL_MS, self._av_sync_tick)
         self.emit_info()
 

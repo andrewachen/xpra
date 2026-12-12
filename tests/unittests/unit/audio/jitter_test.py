@@ -96,8 +96,15 @@ class TestDelayHistogram(unittest.TestCase):
 
 
 class FakeQueueElement:
-    """ records GStreamer element property access for controller tests """
+    """ records GStreamer element property access for controller tests
+
+    Enforces the guint64 property range the way the real GstQueue does:
+    a negative value raises TypeError ("could not convert to guint64"),
+    which is what made a bad controller interaction abort add_data.
+    The default initial max matches the pipeline's QUEUE_TIME (450ms).
+    """
     MS_TO_NS = 1_000_000
+    GUINT64_MAX = 2 ** 64 - 1
 
     def __init__(self, max_ms=450):
         self.props = {
@@ -111,6 +118,8 @@ class FakeQueueElement:
         return self.props[name]
 
     def set_property(self, name, value):
+        if not 0 <= value <= self.GUINT64_MAX:
+            raise TypeError(f"property '{name}' could not convert {value} to guint64")
         self.set_calls.append((name, value))
         self.props[name] = value
 
@@ -348,6 +357,73 @@ class TestControllerGating(unittest.TestCase):
         assert sink.queue.min_ms() == 0
         assert not sink.queue.set_calls
 
+    def test_low_video_target_without_tempo_does_not_crash(self):
+        """ a small LAN video target (15ms → max-size-time 45ms) must not
+        drive max-size-time below what legacy refill needs (mst >= mtt+50):
+        a negative min-threshold-time raises TypeError from GstQueue and
+        aborted every subsequent add_data """
+        sink = self.make_queue_sink()
+        sink.refill = True
+        sink.levels = deque((monotonic() - 5.0, v) for v in range(20))
+        with patch("xpra.audio.sink.GLib.timeout_add", return_value=0), \
+                patch("xpra.audio.sink.GLib.source_remove"):
+            sink.set_av_sync_target(15)
+        # refill floor: UNDERRUN_MIN_LEVEL(150) + the 50ms min/max gap —
+        # the controller must not shrink max-size-time below it:
+        assert sink.queue.max_ms() >= 200, f"max={sink.queue.max_ms()}"
+        sink.last_min_update = monotonic() - 10
+        sink.set_min_level()  # must not raise
+        assert sink.queue.min_ms() > 0, "refill must still be able to set a threshold"
+        assert sink.queue.min_ms() < sink.queue.max_ms(), "min/max gap must stay positive"
+
+    def test_tick_shrink_respects_refill_min_threshold(self):
+        """ while refill is active the tick must not shrink max-size-time
+        below the live min-threshold-time (+50ms margin) — a max at or
+        below the min stalls the queue """
+        sink = self.make_queue_sink()
+        sink.refill = True
+        sink.queue_state = "running"
+        sink.av_sync_target = 15
+        sink.queue.props["min-threshold-time"] = 150 * sink.queue.MS_TO_NS
+        sink.queue.props["max-size-time"] = 220 * sink.queue.MS_TO_NS
+        with patch("xpra.audio.sink.monotonic", FakeClock()):
+            sink._av_sync_tick()
+        # a plain 30ms shrink step would land at 190, below min(150)+50:
+        assert sink.queue.max_ms() >= 200, \
+            f"shrunk below the refill floor: {sink.queue.max_ms()}"
+
+    def test_max_converges_to_jitter_headroom_without_tempo(self):
+        """ once refill has completed, the controller may shrink to the
+        jitter target + headroom (20+30=50ms here) — convergence stops
+        inside the dead band above the target, never below it """
+        sink = self.make_queue_sink()
+        sink.refill = False
+        sink.queue_state = "running"
+        for _ in range(50):
+            sink._delay_histogram.add(5.0)
+        sink.queue.props["max-size-time"] = 220 * sink.queue.MS_TO_NS
+        with patch("xpra.audio.sink.monotonic", FakeClock()):
+            for _ in range(12):
+                sink._av_sync_tick()
+        from xpra.audio.sink import AV_SYNC_DEAD_BAND_MS, AV_SYNC_HEADROOM_MS
+        steady = sink.queue.max_ms()
+        assert 50 <= steady <= 50 + AV_SYNC_DEAD_BAND_MS, \
+            f"expected convergence to ~50ms (dead band {AV_SYNC_DEAD_BAND_MS}), got {steady}"
+        assert steady >= AV_SYNC_HEADROOM_MS
+
+    def test_first_target_does_not_zero_min_threshold_without_tempo(self):
+        """ zeroing min-threshold-time is a tempo-mode move (PreemptiveExpand
+        needs a drainable queue) — a first video target must not wipe the
+        legacy refill threshold when no tempo element exists """
+        sink = self.make_queue_sink()
+        sink.refill = True
+        sink.queue.props["min-threshold-time"] = 150 * sink.queue.MS_TO_NS
+        with patch("xpra.audio.sink.GLib.timeout_add", return_value=0), \
+                patch("xpra.audio.sink.GLib.source_remove"):
+            sink.set_av_sync_target(100)
+        assert sink.queue.min_ms() == 150, "first video target wiped the refill threshold"
+        assert sink.queue.max_ms() >= 200
+
 
 class TestSetAvSyncTarget(unittest.TestCase):
 
@@ -389,6 +465,58 @@ class TestSetAvSyncTarget(unittest.TestCase):
             sink.set_av_sync_target(0)
         assert sink.av_sync_timer == 0
         remove.assert_called_once_with(987654)
+
+
+class TestJitterControllerTakeover(unittest.TestCase):
+    """ starting the controller must not leave legacy refill state behind,
+    and must not start at all until that state has been cleared """
+
+    @staticmethod
+    def make_takeover_sink():
+        sink = make_sink()
+        sink.queue = FakeQueueElement()
+        sink.tempo_element = object()
+        sink.queue_state = "running"
+        sink.refill = True
+        sink.queue.props["min-threshold-time"] = 100 * sink.queue.MS_TO_NS
+        for _ in range(JITTER_MIN_SAMPLES + 1):
+            sink._delay_histogram.add(30.0)
+        return sink
+
+    def test_takeover_clears_refill_state(self):
+        sink = self.make_takeover_sink()
+        assert sink._ready_for_jitter_controller() is True
+        assert sink.queue.min_ms() == 0, "refill threshold survived the takeover"
+        assert sink.refill is False, "stale refill flag survived the takeover"
+
+    def test_takeover_deferred_while_level_lock_busy(self):
+        sink = self.make_takeover_sink()
+        with sink.level_lock:  # simulate the streaming thread holding the lock
+            assert sink._ready_for_jitter_controller() is False
+        assert sink.queue.min_ms() == 100, "threshold cleared without the lock"
+        assert sink.refill is True
+        # once the lock is free the takeover completes:
+        assert sink._ready_for_jitter_controller() is True
+        assert sink.queue.min_ms() == 0
+        assert sink.refill is False
+
+    def test_add_data_defers_timer_until_takeover_succeeds(self):
+        """ installing the controller timer before the min-threshold clear
+        succeeded would leave the threshold stuck: the first tick makes the
+        jitter target positive, which gates set_min_level forever """
+        sink = self.make_takeover_sink()
+        sink.src = object()
+        sink.can_push_buffer = lambda: True
+        sink.do_add_data = lambda data, metadata: True
+        sink.rec_queue_level = lambda data: None
+        sink.emit_info = lambda: None
+        with patch("xpra.audio.sink.GLib.timeout_add") as timeout_add:
+            with sink.level_lock:
+                sink.add_data(b"\0" * 4, {})
+                assert timeout_add.call_count == 0, \
+                    "timer installed before the min-threshold clear succeeded"
+            sink.add_data(b"\0" * 4, {})
+            assert timeout_add.call_count == 1, "takeover never completed"
 
 
 class TestComputeJitterTarget(unittest.TestCase):

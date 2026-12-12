@@ -101,6 +101,9 @@ def run_worker(url: str, args) -> None:
     rtts: list[float] = []
     sent: dict[int, float] = {}     # ping echo timestamp (ms) -> monotonic send time
     state = {"done": False, "bulk": 0}
+    import uuid as _uuid
+    import time as _time
+    probe_uuid = _uuid.uuid4().hex
 
     class TimingClient(MonitorXpraClient):
 
@@ -108,17 +111,43 @@ def run_worker(url: str, args) -> None:
             super().__init__(opts)
             self.hello_extra["quic.substreams"] = substreams
             self.hello_extra["share"] = True
+            # the monitor client has no ping subsystem: advertise the
+            # capability so the server still echoes our probe pings
+            # (the replies are timed by the `process_packet` hook below):
+            self.hello_extra["ping"] = True
 
-        def _process_echo(self, packet) -> None:
-            echotime = packet.get_u64(1)
-            started = sent.pop(echotime, None)
-            if started is not None:
-                rtts.append(monotonic() - started)
-            return super()._process_echo(packet)
+        def server_connection_established(self, caps: typedict) -> bool:
+            # monitor-style clients skip the network caps parse
+            # (see CommandConnectClient.server_connection_established),
+            # so enable the input substreams here instead:
+            if caps.boolget("quic.substreams"):
+                conn = getattr(self._protocol, "_conn", None)
+                if conn and hasattr(conn, "enable_substreams"):
+                    conn.enable_substreams()
+            return super().server_connection_established(caps)
+
+        def process_packet(self, proto, packet) -> None:
+            # time our probe pings and swallow the echoes: the monitor client
+            # has no handler for `ping-echo` and an unknown packet type makes
+            # the dispatcher close the protocol (see handle_invalid_packet)
+            if packet.get_type() == "ping-echo":
+                echotime = packet.get_u64(1)
+                started = sent.pop(echotime, None)
+                if started is not None:
+                    rtts.append(monotonic() - started)
+                return
+            return super().process_packet(proto, packet)
 
         def do_command(self, caps: typedict) -> None:
             negotiated = caps.boolget("quic.substreams")
             conn = getattr(self._protocol, "_conn", None)
+            if substreams and negotiated:
+                # the substream allocation is queued on the asyncio loop,
+                # which runs independently: give it a moment
+                import time as _t
+                deadline = _t.monotonic() + 5
+                while not getattr(conn, "_substream_ids", None) and _t.monotonic() < deadline:
+                    _t.sleep(0.05)
             sids = sorted(getattr(conn, "_substream_ids", ()) or ())
             print(f"  connected: server quic.substreams={negotiated}, "
                   f"client substream ids={sids}, probe pass substreams={substreams}")
@@ -140,6 +169,7 @@ def run_worker(url: str, args) -> None:
             # keep the main stream congested with bulk packets:
             if state["done"]:
                 return False
+            state["bulkfires"] = state.get("bulkfires", 0) + 1
             try:
                 self.send("probe-bulk", b"x" * args.bulk_size)
                 state["bulk"] += args.bulk_size
@@ -154,7 +184,12 @@ def run_worker(url: str, args) -> None:
             echotime = int(1000.0 * monotonic())
             sent[echotime] = monotonic()
             # same wire format as the ping subsystem: (time, wall-clock, uuid)
-            self.send("ping", echotime, int(1000.0 * _wall_time()), self.uuid)
+            try:
+                self.send("ping", echotime, int(1000.0 * _time.time()), probe_uuid)
+            except Exception:
+                # keep the timer alive: a transient send failure is not fatal,
+                # the lost-probes counter reports it at the end
+                return True
             return True
 
         def finish(self) -> bool:
@@ -168,7 +203,7 @@ def run_worker(url: str, args) -> None:
 
     print(f"connecting to {url} (substreams={substreams})...")
     app = TimingClient(opts)
-    display_desc = do_pick_display(lambda msg: sys.exit(msg), opts, [url], [sys.argv[0], url])
+    display_desc = do_pick_display(opts, [url])
     app.display_desc = display_desc
     try:
         connect_to_server(app, display_desc, opts)
@@ -193,6 +228,7 @@ def run_worker(url: str, args) -> None:
         "p95-ms": round(srtt[min(int(n * 0.95), n - 1)], 2),
         "max-ms": round(srtt[-1], 2),
         "bulk-mb": round(state["bulk"] / 1e6, 1),
+        "bulk-fires": state.get("bulkfires", 0),
         "lost-probes": len(sent),
     }
     print("STATS " + repr(stats))
@@ -203,7 +239,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="QUIC input round-trip probe (substreams vs main stream)",
         epilog="The bulk flood keeps the client's main stream congested during both passes.")
-    parser.add_argument("url", help="xpra server (ie: quic://127.0.0.1:14500/)")
+    parser.add_argument("url", nargs="?", default=None, help="xpra server (ie: quic://127.0.0.1:14500/)")
     parser.add_argument("--duration", type=float, default=10, help="seconds per pass")
     parser.add_argument("--bulk-size", type=int, default=2000000, help="bulk packet payload size in bytes")
     parser.add_argument("--bulk-interval", type=float, default=0.05, help="seconds between bulk packets")
@@ -218,6 +254,8 @@ def main() -> int:
         run_worker(args.worker, args)
         return 0
 
+    if not args.url:
+        parser.error("the url is required (ie: quic://127.0.0.1:14500/)")
     url = args.url if "://" in args.url else f"quic://{args.url}/"
     results = {}
     if not args.multi_only:

@@ -58,10 +58,11 @@ WS_HEADERS: dict[str, str | int] = {
     "user-agent": USER_AGENT,
 }
 
-# route these client->server packet type prefixes to the shared input substream:
+# route these client->server packet type prefixes to the shared input substream
+# (the client sends "keyboard-event" and "pointer-*" packets):
 CLIENT_SUBSTREAM_PACKET_TYPES = tuple(x.strip() for x in os.environ.get(
     "XPRA_QUIC_CLIENT_SUBSTREAM_PACKET_TYPES",
-    "key-,pointer"
+    "keyboard,pointer"
 ).split(",") if x.strip())
 
 WT_HEADERS: dict[str, str] = {

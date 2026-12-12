@@ -128,7 +128,7 @@ class ClientSubstreamTest(unittest.TestCase):
     def test_no_substreams_before_enable(self):
         wsc, _conn = self.make_client_connection()
         # before the server hello enables them, everything rides the main stream:
-        for packet_type in ("key-action", "key-up", "pointer-position", "pointer-button"):
+        for packet_type in ("keyboard-event", "keyboard-config", "pointer-motion", "pointer-button"):
             with self.subTest(packet_type=packet_type):
                 assert wsc.get_packet_stream_id(packet_type) == wsc.stream_id
                 assert not wsc.is_substream_packet(packet_type)
@@ -140,7 +140,8 @@ class ClientSubstreamTest(unittest.TestCase):
         assert wsc._use_substreams
         # all causally related input shares ONE ordered substream
         # (QUIC only preserves order within a stream):
-        for packet_type in ("key-action", "key-up", "pointer-position", "pointer-button"):
+        # these are the packet types the client actually sends:
+        for packet_type in ("keyboard-event", "keyboard-config", "pointer-motion", "pointer-button"):
             with self.subTest(packet_type=packet_type):
                 assert wsc.get_packet_stream_id(packet_type) == 8
                 assert wsc.is_substream_packet(packet_type)
@@ -157,9 +158,9 @@ class ClientSubstreamTest(unittest.TestCase):
         with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
             wsc.enable_substreams()
         encoder = packet_encoding.get_encoder(packet_encoding.get_enabled_encoders()[0])
-        record = make_record(encoder, Packet("key-action", "A", True, 0, 0))
+        record = make_record(encoder, Packet("keyboard-event", 0, "A", True, {"keyval": 65, "string": "A"}))
         with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
-            assert wsc.stream_write(record, "key-action") == len(record)
+            assert wsc.stream_write(record, "keyboard-event") == len(record)
         # the raw record went to the substream, the main stream got nothing:
         assert data_sent_on(conn.quic_connection, 8) == [INPUT_STREAM_HEADER, record]
         conn.send_data.assert_not_called()
@@ -181,10 +182,10 @@ class ClientSubstreamTest(unittest.TestCase):
         wsc, _conn = self.make_client_connection()
         # before enable: is_substream_packet is False, so the websocket
         # framing must be added (packets ride the main websocket stream):
-        assert not wsc.is_substream_packet("key-action")
+        assert not wsc.is_substream_packet("keyboard-event")
         with patch("xpra.net.quic.client.get_threaded_loop", lambda: ImmediateLoop()):
             wsc.enable_substreams()
-        assert wsc.is_substream_packet("key-action")
+        assert wsc.is_substream_packet("keyboard-event")
         assert not wsc.is_substream_packet("ping")
 
 
@@ -204,8 +205,8 @@ class WebsocketFramingTest(unittest.TestCase):
         assert header[:1] == bytes((0x80 | OPCODE.BINARY, ))
         # once the connection routes a packet type to a substream,
         # the payload must be a raw xpra record:
-        proto._conn.is_substream_packet = lambda packet_type: packet_type.startswith("key-")
-        assert proto.make_frame_header("key-action", items) == b""
+        proto._conn.is_substream_packet = lambda packet_type: packet_type.startswith("keyboard")
+        assert proto.make_frame_header("keyboard-event", items) == b""
         # other packet types keep their websocket framing:
         assert proto.make_frame_header("ping", items)[:1] == bytes((0x80 | OPCODE.BINARY, ))
 
@@ -461,9 +462,9 @@ class ServerDemuxTest(unittest.TestCase):
             wsc.read_queue.put(b"")  # eof marker for the main parse thread
 
             # substream 4: key packets, one record split mid-record, one chunked:
-            key_records = [make_record(encoder, Packet("key-action", "A", True, i, 0)) for i in range(2)]
+            key_records = [make_record(encoder, Packet("keyboard-event", i, "A", True, {})) for i in range(2)]
             raw_record, key_main = make_chunked_records(
-                encoder, Packet("key-action", "", 3), 1, b"\x01" * 32)
+                encoder, Packet("keyboard-event", "", 3), 1, b"\x01" * 32)
             protocol.quic_event_received(StreamDataReceived(
                 stream_id=4, data=INPUT_STREAM_HEADER + key_records[0][:5], end_stream=False))
             protocol.quic_event_received(StreamDataReceived(
@@ -494,10 +495,10 @@ class ServerDemuxTest(unittest.TestCase):
 
             pings = [p for p in received if p.get_type() == "ping"]
             assert [p[1] for p in pings] == [1, 2, 3], pings
-            keys = [p for p in received if p.get_type() == "key-action"]
+            keys = [p for p in received if p.get_type() == "keyboard-event"]
             assert len(keys) == 3, keys
-            assert list(keys[0][1:]) == ["A", True, 0, 0], repr(keys[0])
-            assert list(keys[1][1:]) == ["A", True, 1, 0], repr(keys[1])
+            assert list(keys[0][1:]) == [0, "A", True, {}], repr(keys[0])
+            assert list(keys[1][1:]) == [1, "A", True, {}], repr(keys[1])
             # the chunked packet: raw chunk reassembled into item 1:
             assert keys[2][1] == b"\x01" * 32, keys[2]
             assert keys[2][2] == 3, keys[2]

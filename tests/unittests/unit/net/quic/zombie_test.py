@@ -17,8 +17,9 @@ Unit tests for QUIC zombie-connection cleanup:
   nonresponsive endpoint, with and without fast-open.
 
 The nonresponsive endpoint is a loopback UDP socket that is bound but never
-read from: fully local and deterministic, and the kernel silently discards
-the datagrams piled up in its receive buffer (no ICMP, no listener needed).
+answered: fully local and deterministic, datagrams are counted and
+discarded (nothing is ever sent back), so post-failure silence can be
+asserted to prove an abandoned endpoint stopped sending.
 """
 
 import asyncio
@@ -364,6 +365,38 @@ class WriteFailureTest(unittest.TestCase):
         assert not reader.is_alive(), "reader still blocked after the substream write failure"
         assert result == [b""], result
 
+    def test_write_substream_after_quic_close_closes_wrapper(self):
+        # QuicConnection.send_stream_data does NOT raise on a closing or
+        # closed connection (unlike the H3 layer's send_data): without an
+        # is_closing() pre-check the write is silently buffered into the
+        # dead stream and the wrapper stays open with its reader blocked
+        async def scenario():
+            from xpra.net.quic.client import WebSocketClient
+            config = QuicConfiguration(is_client=True, alpn_protocols=list(H3_ALPN))
+            quic = QuicConnection(configuration=config)
+            quic.connect(("127.0.0.1", 14500), now=0)
+            client = WebSocketClient(quic)
+            client.transmit = lambda: None
+            wsc = client.open("localhost", 14500, "/")
+            with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+                wsc.enable_substreams()
+            result: list = []
+            reader = Thread(target=lambda: result.append(wsc.read(1)), daemon=True)
+            reader.start()
+            sleep(0.5)
+            assert reader.is_alive()
+            writes = wsc.output_writecount
+            quic.close()
+            with patch("xpra.net.quic.connection.get_threaded_loop", lambda: ImmediateLoop()):
+                # must not raise, and must not buffer into the dead stream:
+                assert wsc.write_substream(b"payload", "keyboard-event") == len(b"payload")
+            assert wsc.closed, "write on a closing QUIC connection did not close the wrapper"
+            assert wsc.output_writecount == writes, "bytes were written to the dead stream"
+            reader.join(timeout=5)
+            assert not reader.is_alive(), "reader still blocked after QUIC closed underneath"
+            assert result == [b""], result
+        asyncio.run(scenario())
+
 
 @unittest.skipUnless(HAVE_AIOQUIC, "aioquic not available")
 class ConnectTimeoutTest(unittest.TestCase):
@@ -427,6 +460,13 @@ class ConnectTimeoutTest(unittest.TestCase):
                 sleep(0.1)
             assert conn.closed, "handshake watcher never closed the fast-open connection"
             assert conn.error == ExitCode.CONNECTION_FAILED, conn.error
+            # the abandoned endpoint must stop sending once the handshake
+            # watcher closed the connection (the retransmit timer kept
+            # retransmitting the ClientHello otherwise):
+            sent = silent.received()
+            sleep(3)
+            assert silent.received() == sent, \
+                f"{silent.received() - sent} datagrams sent after the handshake timed out"
         finally:
             silent.close()
 

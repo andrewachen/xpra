@@ -422,14 +422,40 @@ def pyopenssl_ca_certs(ca_certs: str) -> str:
     return ""
 
 
-async def _watch_handshake(protocol: XpraQuicConnectionProtocol, conn, timeout: float) -> None:
+def _abandon_quic_endpoint(protocol: QuicConnectionProtocol, transport=None) -> None:
+    """Stop a QUIC endpoint whose handshake will never complete.
+
+    Without this, a failed connect keeps retransmitting the ClientHello in
+    the background for as long as the process lives, and the abandoned
+    `wait_connected` waiter gets its exception set without a consumer
+    (asyncio logs "Future exception was never retrieved"). Runs on the
+    asyncio loop thread; aioquic ignores a redundant close and asyncio an
+    already closed transport, so this is safe to race a natural close.
+    """
+    waiter = getattr(protocol, "_connected_waiter", None)
+    if waiter is not None:
+        def consume_waiter_exception(future):
+            if not future.cancelled():
+                future.exception()
+        waiter.add_done_callback(consume_waiter_exception)
+    protocol.close()
+    if transport is None:
+        transport = getattr(protocol, "_transport", None)
+    if transport is not None and not transport.is_closing():
+        transport.close()
+
+
+async def _watch_handshake(protocol: XpraQuicConnectionProtocol, conn, timeout: float,
+                           transport=None) -> None:
     # Background watcher for fast-open connects: wait for the QUIC/TLS handshake
     # to complete (or fail) without blocking the caller, so the first user write
     # still rides the same flight as the ClientHello (preserving the fast-open RTT
     # saving). If the handshake fails — either by timeout or by the server sending
     # a CRYPTO_ERROR (e.g. cert hostname mismatch) — we surface a meaningful
     # ExitCode via conn.handshake_failed() so the blocked read() raises InitExit
-    # instead of timing out at the higher layer.
+    # instead of timing out at the higher layer. The endpoint is then abandoned:
+    # on a timeout the QUIC connection is still alive and would keep
+    # retransmitting the ClientHello forever.
     try:
         await asyncio.wait_for(protocol.wait_connected(), timeout=timeout)
         log("fast-open handshake watcher: connected")
@@ -445,11 +471,15 @@ async def _watch_handshake(protocol: XpraQuicConnectionProtocol, conn, timeout: 
         if err & QuicErrorCode.CRYPTO_ERROR:
             conn.handshake_failed(ExitCode.SSL_CERTIFICATE_VERIFY_FAILURE,
                                   msg or "SSL certificate verification failed")
-            return
-        conn.handshake_failed(ExitCode.CONNECTION_FAILED,
-                              msg or f"QUIC connection closed with error 0x{err:x}")
-        return
-    conn.handshake_failed(ExitCode.CONNECTION_FAILED, "QUIC handshake timed out")
+        else:
+            conn.handshake_failed(ExitCode.CONNECTION_FAILED,
+                                  msg or f"QUIC connection closed with error 0x{err:x}")
+    else:
+        conn.handshake_failed(ExitCode.CONNECTION_FAILED, "QUIC handshake timed out")
+    # the handshake will never complete: release the endpoint either way.
+    # On the close_event path the QUIC connection already terminated and
+    # this only releases the socket.
+    _abandon_quic_endpoint(protocol, transport)
 
 
 def _quic_connect(create_protocol, host: str, port: int, path: str, fast_open: bool):
@@ -483,29 +513,14 @@ def _quic_connect(create_protocol, host: str, port: int, path: str, fast_open: b
             conn = protocol.open(host, port, path)
             log(f"quic connection {conn}")
             if fast_open:
-                asyncio.ensure_future(_watch_handshake(protocol, conn, CONNECT_TIMEOUT))
+                asyncio.ensure_future(_watch_handshake(protocol, conn, CONNECT_TIMEOUT, transport))
             return conn
         except asyncio.TimeoutError:
             log(f"connection to {pretty_socket(addr)} timed out")
-            # the abandoned wait_connected waiter gets its exception set when
-            # the close completes: consume it, so asyncio does not log
-            # "Future exception was never retrieved"
-            waiter = protocol._connected_waiter
-            if waiter is not None:
-                def consume_waiter_exception(future):
-                    if not future.cancelled():
-                        future.exception()
-                waiter.add_done_callback(consume_waiter_exception)
-            # mirror aioquic's own connect() cleanup: stop the ClientHello
-            # retransmissions, let the close complete, release the socket
-            # (aioquic ignores a redundant close, asyncio an already closed
-            # transport)
-            protocol.close()
-            try:
-                await asyncio.wait_for(protocol.wait_closed(), timeout=5)
-            except asyncio.TimeoutError:
-                log("quic endpoint close did not complete in time")
-            transport.close()
+            # the endpoint never answered: stop the ClientHello retransmissions
+            # and release the socket, so the failed attempt does not keep
+            # sending in the background
+            _abandon_quic_endpoint(protocol, transport)
             raise InitExit(ExitCode.CONNECTION_FAILED, "connection timed out") from None
         except Exception as e:
             log("connect()", exc_info=True)

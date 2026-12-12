@@ -142,6 +142,8 @@ class ClientSubstreamTest(unittest.TestCase):
         from xpra.net.quic.client import ClientWebSocketConnection
         conn = MagicMock()
         conn.quic_connection.get_next_available_stream_id.return_value = next_stream_id
+        # a MagicMock quic connection would otherwise claim to be closing:
+        conn.quic_connection.is_closing.return_value = False
         wsc = ClientWebSocketConnection(conn, 0, lambda: None, "localhost", 14500)
         return wsc, conn
 
@@ -395,6 +397,8 @@ class FramingRoutingTest(unittest.TestCase):
         from xpra.net.websockets.protocol import WebSocketProtocol
         conn = MagicMock()
         conn.quic_connection.get_next_available_stream_id.return_value = next_stream_id
+        # a MagicMock quic connection would otherwise claim to be closing:
+        conn.quic_connection.is_closing.return_value = False
         wsc = ClientWebSocketConnection(conn, 0, lambda: None, "localhost", 14500)
         proto = WebSocketProtocol(wsc, MagicMock())
         proto.enable_default_encoder()

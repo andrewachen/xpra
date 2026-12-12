@@ -152,6 +152,12 @@ class XpraQuicConnection(Connection):
         is gone (e.g., SIGKILL). Putting empty bytes in the read queue
         unblocks SocketProtocol's read thread, which triggers the full
         xpra disconnect chain (stops audio sources, cleans up state).
+
+        The underlying QUIC connection is closed too, scheduled on the
+        asyncio loop: the disconnect chain's close() skips send_close()
+        once `closed` is already True, and without this the peer would
+        only notice when its own transport times out. Skipped when QUIC
+        closed underneath us (nothing left to close).
         """
         if self.closed:
             return
@@ -273,6 +279,15 @@ class XpraQuicConnection(Connection):
             # on a dead stream.
             if self.closed or stream_id not in self._substream_ids:
                 log(f"substream {stream_id} is gone, packet {packet_type} dropped")
+                return
+            if self.connection.quic_connection.is_closing():
+                # QuicConnection.send_stream_data does not raise on a closing
+                # connection (unlike the H3 layer's send_data): without this
+                # check the write would be silently buffered into the dead
+                # stream and the wrapper would stay open with its reader
+                # blocked
+                log(f"quic connection is closing, packet {packet_type} dropped")
+                self._close_dead_connection("quic connection closed underneath")
                 return
             try:
                 self.do_write_substream(stream_id, data)

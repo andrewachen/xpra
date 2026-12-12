@@ -5,7 +5,7 @@
 
 import os
 from random import random
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from typing import Any
 from collections.abc import Callable, Sequence
 
@@ -146,6 +146,20 @@ class XpraQuicConnection(Connection):
                 self.closed = True
         Connection.close(self)
 
+    def _close_dead_connection(self, reason: str = "write failed") -> None:
+        """Mark connection closed and unblock the read thread.
+
+        Called when a write to the QUIC stream fails, indicating the peer
+        is gone (e.g., SIGKILL). Putting empty bytes in the read queue
+        unblocks SocketProtocol's read thread, which triggers the full
+        xpra disconnect chain (stops audio sources, cleans up state).
+        """
+        if self.closed:
+            return
+        log.info("QUIC connection dead (%s): %s", reason, self)
+        self.closed = True
+        self.read_queue.put(b"")
+
     def send_close(self, code=QuicErrorCode.NO_ERROR, reason="") -> None:
         # we just close the quic connection here
         # subclasses may also override this method to send close messages specific to the protocol
@@ -189,11 +203,12 @@ class XpraQuicConnection(Connection):
                 else:
                     self.do_write(self.stream_id, data)
                 self.transmit()
-            except (H3Error, QuicError):
+            except Exception:
                 if self.closed or self.connection.quic_connection.is_closing():
                     log(f"connection is already closed, packet {packet_type} dropped")
                     return
-                raise
+                log(f"write failed for {packet_type} on stream {self.stream_id}", exc_info=True)
+                self._close_dead_connection(f"write failed: {packet_type}")
 
         get_threaded_loop().call(do_write_main)
         return len(buf)
@@ -251,7 +266,8 @@ class XpraQuicConnection(Connection):
                         or self.connection.quic_connection.is_closing():
                     log(f"substream {stream_id} is gone or closing, packet {packet_type} dropped")
                     return
-                raise
+                log(f"write failed for {packet_type} on substream {stream_id}", exc_info=True)
+                self._close_dead_connection(f"write failed: {packet_type} on substream {stream_id}")
 
         get_threaded_loop().call(do_write)
         return len(data)
@@ -371,12 +387,26 @@ class XpraQuicConnection(Connection):
         # and the headers were sent, and once the stream or the connection is closing:
         return self.connection.get_datagram_capacity(self.stream_id) or 0
 
+    # check for closed connection every READ_TIMEOUT seconds
+    READ_TIMEOUT = 60
     def read(self, n: int) -> bytes:
         log("quic.read(%s)", n)
-        data = self.read_queue.get()
-        self.input_bytecount += len(data)
-        self.input_readcount += 1
-        return data
+        while not self.closed:
+            try:
+                data = self.read_queue.get(timeout=self.READ_TIMEOUT)
+                self.input_bytecount += len(data)
+                self.input_readcount += 1
+                return data
+            except Empty:
+                continue
+        # drain any remaining data before signaling EOF
+        try:
+            data = self.read_queue.get_nowait()
+            self.input_bytecount += len(data)
+            self.input_readcount += 1
+            return data
+        except Empty:
+            return b""
 
     def handshake_failed(self, exit_code: ExitCode, message: str) -> None:
         # Called by the client-side handshake watcher when the QUIC/TLS handshake

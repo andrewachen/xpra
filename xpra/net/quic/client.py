@@ -472,17 +472,24 @@ def _quic_connect(create_protocol, host: str, port: int, path: str, fast_open: b
             protocol.connect(addr, transmit=False)
         else:
             protocol.connect(addr)
+        from xpra.scripts.picker import CONNECT_TIMEOUT
         log("awaiting connected state")
         try:
             if not fast_open:
-                await protocol.wait_connected()
+                # bound connection establishment: against a nonresponsive
+                # endpoint, aioquic keeps retransmitting the ClientHello forever
+                await asyncio.wait_for(protocol.wait_connected(), timeout=CONNECT_TIMEOUT)
             log(f"{protocol}.open({host!r}, {port}, {path!r})")
             conn = protocol.open(host, port, path)
             log(f"quic connection {conn}")
             if fast_open:
-                from xpra.scripts.picker import CONNECT_TIMEOUT
                 asyncio.ensure_future(_watch_handshake(protocol, conn, CONNECT_TIMEOUT))
             return conn
+        except asyncio.TimeoutError:
+            # the endpoint never answered: aioquic would keep retransmitting
+            # the ClientHello forever, so fail the connection attempt instead
+            log(f"connection to {pretty_socket(addr)} timed out")
+            raise InitExit(ExitCode.CONNECTION_FAILED, "connection timed out") from None
         except Exception as e:
             log("connect()", exc_info=True)
             # try to get a more meaningful exception message:

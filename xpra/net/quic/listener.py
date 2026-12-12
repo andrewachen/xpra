@@ -19,6 +19,7 @@ from aioquic.h3.events import (
 )
 from aioquic.quic.connection import stream_is_client_initiated, stream_is_unidirectional
 from aioquic.quic.events import (
+    ConnectionTerminated,
     ProtocolNegotiated,
     QuicEvent,
     StopSendingReceived,
@@ -83,6 +84,41 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
         substreams are routed to it explicitly (never by scanning handlers)."""
         log(f"enable_substream_interception({handler})")
         self._substream_target = handler
+
+    def _cleanup_handlers(self, reason: str = "") -> None:
+        """Close all handlers and unblock their read threads.
+
+        Ensures the xpra protocol detects the disconnect and cleans up
+        audio sources, client state, etc.
+        """
+        if not self._handlers:
+            return
+        log.info("cleaning up %d QUIC handlers: %s", len(self._handlers), reason)
+        for handler in self._handlers.values():
+            log.info("closing handler %s", handler)
+            try:
+                if not getattr(handler, "closed", True):
+                    handler.close()
+            except Exception:
+                log("error closing handler %s", handler, exc_info=True)
+            # unblock the SocketProtocol read thread so it detects EOF,
+            # even when closing the handler raised (a dead connection
+            # cannot carry the close frame):
+            rq = getattr(handler, "read_queue", None)
+            if rq:
+                rq.put(b"")
+        self._handlers.clear()
+        # the connection is gone: drop the substream demux state with it,
+        # and stop intercepting so a trailing event cannot register handlers
+        # on a dead connection
+        self._substream_handlers.clear()
+        self._pending_substreams.clear()
+        self._substream_closed.clear()
+        self._substream_target = None
+
+    def connection_lost(self, exc) -> None:
+        self._cleanup_handlers(f"transport lost: {exc}")
+        super().connection_lost(exc)
 
     def _handle_substream_event(self, event: QuicEvent) -> bool:
         """
@@ -197,6 +233,11 @@ class HttpServerProtocol(XpraQuicConnectionProtocol):
     def quic_event_received(self, event: QuicEvent) -> None:
         log("hsp:quic_event_received(%s)", Ellipsizer(event))
         super().quic_event_received(event)
+        if isinstance(event, ConnectionTerminated):
+            # the peer is gone: close the handlers so their blocked readers
+            # see EOF and the xpra protocol can clean up, then stop processing
+            self._cleanup_handlers(f"QUIC terminated: {event.reason_phrase}")
+            return
         if isinstance(event, ProtocolNegotiated) and event.alpn_protocol in H3_ALPN:
             # WebTransport needs datagrams, which QUIC only accepts with a `MAX_DATAGRAM_FRAME_SIZE`:
             enable_webtransport = bool(self.quic_connection.configuration.max_datagram_frame_size)

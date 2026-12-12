@@ -26,7 +26,6 @@ try:
     from aioquic.quic.configuration import QuicConfiguration
     from aioquic.quic.connection import QuicConnection
     from aioquic.h3.connection import H3Connection, H3_ALPN
-    from aioquic.h3.exceptions import InvalidStreamStateError
     from aioquic.h3.events import HeadersReceived, DataReceived, DatagramReceived
     from aioquic.quic.events import HandshakeCompleted
     from cryptography import x509
@@ -379,12 +378,17 @@ class QuicDatagramTest(unittest.TestCase):
         assert self.received(pair) == (b"", [])
 
     def test_write_on_stopped_stream(self):
-        # other errors are not hidden:
+        # a write failure means the peer is gone (here: it stop-sent the main
+        # stream): the connection is marked dead and its reader unblocked,
+        # the failure is logged rather than raised into the asyncio loop,
+        # where it would only be logged while the zombie connection leaks
         pair, sender = self.make_pair()
         pair.squic.stop_stream(pair.stream_id, 0x10c)
         pair.drain_link()
-        with self.assertRaises(InvalidStreamStateError):
-            sender.stream_write(b"stopped", STREAM_TYPE)
+        sender.stream_write(b"stopped", STREAM_TYPE)
+        assert sender.closed
+        # the blocked reader sees EOF:
+        assert sender.read_queue.qsize() == 1
 
     def test_discard_datagrams(self):
         # `XPRA_QUIC_DATAGRAM_DROP_PCT` simulates datagram loss, the stream is not affected:

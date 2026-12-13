@@ -33,9 +33,21 @@ RUN apt-get update && apt-get -y install --no-install-recommends \
 # xpra/codecs/nvidia/nvenc/encoder.pyx (int-to-enum typing became an error)
 RUN pip3 install "cython<3.1" --break-system-packages
 
-# Download nvEncodeAPI.h (SDK 13) from FFmpeg/nv-codec-headers.
+# Download nvEncodeAPI.h (SDK 13.0) from FFmpeg/nv-codec-headers.
+# Pinned to the n13.0.19.1 release tag: the driver's libnvidia-encode
+# rejects an apiVersion newer than the NVENCAPI version it supports
+# (NV_ENC_ERR_INVALID_VERSION at nvEncOpenEncodeSessionEx), and header
+# master tracks the newest SDK, which targets drivers not yet released.
+# Bump the tag when the installed driver's max supported version grows.
+# The two versions pack differently: the driver's
+# NvEncodeAPIGetMaxSupportedVersion returns major<<4|minor (0xd0 =
+# 13.0), while the header's NVENCAPI_VERSION is major|minor<<24 (13.0
+# = 0x0d, 13.1 = 0x0100000d — why 13.1 raw-compares above 0xd0).
+# This repo only carries full X.Y.Z.N release tags, so the pin must
+# use the full form; curl --fail keeps a bad ref from silently saving
+# an HTTP error page as the header.
 RUN mkdir -p /opt/nvenc/Interface && \
-    curl -sL "https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/master/include/ffnvcodec/nvEncodeAPI.h" \
+    curl --fail -sL "https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n13.0.19.1/include/ffnvcodec/nvEncodeAPI.h" \
         -o /opt/nvenc/Interface/nvEncodeAPI.h
 
 # Create a stub libnvidia-encode.so so the linker is happy.
@@ -46,7 +58,7 @@ RUN mkdir -p /usr/lib/x86_64-linux-gnu && \
 
 # Install pkg-config file for nvenc.
 RUN mkdir -p /usr/lib/x86_64-linux-gnu/pkgconfig && \
-    printf 'prefix=/opt/nvenc\nexec_prefix=${prefix}\nincludedir=${prefix}/Interface\nlibdir=/usr/lib/x86_64-linux-gnu\n\nName: nvenc\nDescription: NVENC\nVersion: 13\nLibs: -L${libdir} -lnvidia-encode\nCflags: -I${includedir}\n' \
+    printf 'prefix=/opt/nvenc\nexec_prefix=${prefix}\nincludedir=${prefix}/Interface\nlibdir=/usr/lib/x86_64-linux-gnu\n\nName: nvenc\nDescription: NVENC\nVersion: 13.0\nLibs: -L${libdir} -lnvidia-encode\nCflags: -I${includedir}\n' \
     > /usr/lib/x86_64-linux-gnu/pkgconfig/nvenc.pc
 
 WORKDIR /xpra

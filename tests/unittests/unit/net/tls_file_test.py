@@ -267,6 +267,76 @@ class TestDoFindSslConfigFile(unittest.TestCase):
                 pp.get_ssl_hosts_config_dirs = original
 
 
+class TestGetGenSslCertDir(unittest.TestCase):
+    # the bundled deb venv (/usr/lib/xpra-venv) is a --system-site-packages
+    # overlay the entrypoints re-exec under: generated SSL certs belong in
+    # the distro's /etc/xpra, not inside the venv
+
+    def run_admin(self, prefix):
+        from unittest.mock import patch
+        from xpra.net.tls import file as tls_file
+        with patch("sys.prefix", prefix), \
+             patch("xpra.net.tls.file.is_admin", return_value=True), \
+             patch("xpra.net.tls.file.os.mkdir"):
+            return tls_file.get_gen_ssl_cert_dir()
+
+    def test_distro_prefix_uses_etc(self):
+        assert self.run_admin("/usr") == "/etc/xpra/ssl"
+
+    def test_bundled_venv_prefix_uses_etc(self):
+        assert self.run_admin("/usr/lib/xpra-venv") == "/etc/xpra/ssl"
+
+    def test_other_prefix_kept(self):
+        assert self.run_admin("/usr/local") == "/usr/local/etc/xpra/ssl"
+
+
+class TestSshConfigFilesPrefix(unittest.TestCase):
+
+    def test_bundled_venv_prefix_matches_distro(self):
+        try:
+            from xpra.net.ssh.asyncssh import client
+        except ImportError as e:
+            self.skipTest(f"asyncssh not available: {e}")
+        from unittest.mock import patch
+        with patch("sys.prefix", "/usr"):
+            expected = client.get_ssh_config_files()
+        with patch("sys.prefix", "/usr/lib/xpra-venv"):
+            assert client.get_ssh_config_files() == expected
+
+
+class TestParamikoSshConfigPrefix(unittest.TestCase):
+    # same defect class as the asyncssh site above: the paramiko client's
+    # ssh_config lookup must treat the bundled venv prefix AS the distro
+    # prefix - identical candidate list (note: for the distro prefix the
+    # candidate is the relative "etc/ssh/ssh_config", matching the
+    # pre-existing behavior)
+
+    def queried_config_paths(self, prefix):
+        from unittest.mock import patch
+        try:
+            from xpra.net.ssh.paramiko import client
+        except ImportError as e:
+            self.skipTest(f"paramiko not available: {e}")
+        paths = []
+
+        def fake_exists(path):
+            paths.append(path)
+            return False
+
+        with patch("sys.prefix", prefix), patch("os.path.exists", fake_exists):
+            client.load_ssh_config()
+        return paths
+
+    def test_bundled_venv_prefix_matches_distro(self):
+        assert self.queried_config_paths("/usr/lib/xpra-venv") == self.queried_config_paths("/usr")
+
+    def test_other_prefix_kept(self):
+        assert "/usr/local/etc/ssh/ssh_config" in self.queried_config_paths("/usr/local")
+
+    def test_distro_prefix_keeps_existing_behavior(self):
+        assert "etc/ssh/ssh_config" in self.queried_config_paths("/usr")
+
+
 def main():
     unittest.main()
 

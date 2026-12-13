@@ -21,7 +21,7 @@ from xpra.gtk.dialogs.common_style import (
 )
 from xpra.util.str_fn import repr_ellipsized
 from xpra.util.i18n import _
-from xpra.common import noop
+from xpra.common import noop, get_system_prefix
 from xpra.os_util import OSX, WIN32, gi_import
 from xpra.util.system import platform_name, is_X11
 from xpra.util.stats import std_unit_dec
@@ -575,7 +575,7 @@ class StartSession(Gtk.Window):
         if self.xsessions is None:
             assert xdg
             from xdg.DesktopEntry import DesktopEntry
-            xsessions_dir = "%s/share/xsessions" % sys.prefix
+            xsessions_dir = "%s/share/xsessions" % get_system_prefix()
             self.xsessions = {}
             if os.path.exists(xsessions_dir):
                 for f in os.listdir(xsessions_dir):

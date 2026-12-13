@@ -12,14 +12,20 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Packaging toolchain + the rest of xpra's debian/control Build-Depends
 # that aren't already in the nvenc image (debhelper et al + X11/GStreamer/
 # Python build deps the codec-only image doesn't need).
+# libvpl-dev: oneVPL HEVC decoder (setup.py enables vpl when the headers are
+# present; without it the deb silently loses HEVC 4:4:4 decode).
+# libva-dev, libde265-dev, libpipewire-0.3-dev, libzstd-dev, libseccomp-dev:
+# new in the 8.0 Build-Depends vs the 6.4.x series.
 RUN apt-get update && apt-get -y install --no-install-recommends \
     debhelper devscripts fakeroot equivs dh-python lintian \
     rsync python3-setuptools \
-    libdav1d-dev libdrm-dev libspng-dev libwayland-dev libproc2-dev \
+    libdav1d-dev libde265-dev libdrm-dev libspng-dev libwayland-dev libproc2-dev \
+    libva-dev libvpl-dev \
+    libzstd-dev libseccomp-dev libpipewire-0.3-dev \
     xserver-xorg-dev xutils-dev xserver-xorg-video-dummy \
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
     python3-gi python3-gi-cairo \
-    python3-paramiko python3-aioquic \
+    python3-paramiko python3-asyncssh python3-aioquic \
     python3-netifaces python3-dbus python3-cryptography \
     python3-xdg python3-setproctitle \
     lsb-release xz-utils \

@@ -5,8 +5,9 @@
 # later version. See the file COPYING for details.
 
 import os
-import sys
 from collections.abc import Iterable
+
+from xpra.common import get_system_prefix
 
 from xpra.x11.bindings.xlib cimport (
     Display, Bool, KeySym, KeyCode, Atom, Window, Status,
@@ -287,7 +288,7 @@ cdef class X11KeyboardBindingsInstance(X11CoreBindingsInstance):
         })
         # ry to load rules files from all include paths until
         # e find one that works:
-        XKB_CONFIG_ROOT = os.environ.get("XPRA_XKB_CONFIG_ROOT", "%s/share/X11/xkb" % sys.prefix)
+        XKB_CONFIG_ROOT = os.environ.get("XPRA_XKB_CONFIG_ROOT", "%s/share/X11/xkb" % get_system_prefix())
         for include_path in (".", XKB_CONFIG_ROOT):
             rules_path = os.path.join(include_path, "rules", rules_name)
             if len(rules_path)>=PATH_MAX:

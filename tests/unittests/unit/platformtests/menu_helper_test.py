@@ -32,6 +32,39 @@ class TestMenuHelperDefaults(unittest.TestCase):
         clear_cache()   # must not raise
 
 
+class TestSystemPrefixDefaults(unittest.TestCase):
+    # the bundled deb venv re-execs xpra under /usr/lib/xpra-venv: the
+    # module-level system data defaults must keep pointing at the distro
+    # prefix (see xpra.common.get_system_prefix)
+
+    def reload_load_applications(self, prefix, override=None):
+        """Reload menu_helper under `prefix` with XPRA_MENU_LOAD_APPLICATIONS
+        set to `override` (unset when None). Returns a COPY of the module's
+        LOAD_APPLICATIONS; the restoring reload is registered as a cleanup so
+        it runs outside the patched context."""
+        import importlib
+        from xpra.platform.posix import menu_helper
+        self.addCleanup(importlib.reload, menu_helper)
+        env = {k: v for k, v in os.environ.items() if k != "XPRA_MENU_LOAD_APPLICATIONS"}
+        if override is not None:
+            env["XPRA_MENU_LOAD_APPLICATIONS"] = override
+        with patch("sys.prefix", prefix), patch.dict(os.environ, env, clear=True):
+            importlib.reload(menu_helper)
+        return list(menu_helper.LOAD_APPLICATIONS)
+
+    def test_load_applications_default_maps_venv_to_distro(self):
+        assert self.reload_load_applications("/usr/lib/xpra-venv") == ["/usr/share/applications"]
+
+    def test_load_applications_default_distro(self):
+        assert self.reload_load_applications("/usr") == ["/usr/share/applications"]
+
+    def test_load_applications_other_prefix_kept(self):
+        assert self.reload_load_applications("/usr/local") == ["/usr/local/share/applications"]
+
+    def test_load_applications_env_override_wins(self):
+        assert self.reload_load_applications("/usr/lib/xpra-venv", override="/custom/apps") == ["/custom/apps"]
+
+
 class TestPyxdgAPI(unittest.TestCase):
 
     def setUp(self):

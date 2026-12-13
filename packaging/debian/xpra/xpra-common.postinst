@@ -1,0 +1,91 @@
+#!/bin/sh
+# postinst script for xpra-common
+
+set -e
+umask 022
+
+VENV_DIR=/usr/lib/xpra-venv
+VENV_NEW=/usr/lib/xpra-venv.new
+VENV_OLD=/usr/lib/xpra-venv.old
+WHEEL_DIR=/usr/share/xpra/venv-wheels
+
+# The achen deb build bundles the QUIC runtime wheels (aioquic 1.9.x,
+# cryptography >= 48, pip and their transitive dependencies) in WHEEL_DIR:
+# noble's python3-aioquic (0.9.25) is too old to drive the QUIC transport.
+# They are installed into a dedicated venv that overlays the system
+# site-packages, and the xpra entrypoints exec the venv interpreter when
+# it exists (see fs/bin/xpra and fs/bin/xpra_launcher). The venv is built
+# without pip and populated from the bundled pip wheel (a pip new enough for
+# current wheel metadata, kept offline with --no-index), so the python3-venv
+# package is not needed and the system pip's age does not matter.
+# The venv is rebuilt from scratch on every configure and the bundled wheel
+# set is force-installed (--ignore-installed): a plain range-spec install
+# would be satisfied by whatever already sits in the venv or, through
+# --system-site-packages, by the distro's older transitives. Fail-open: a
+# broken install warns and keeps the pre-existing venv - QUIC connectivity
+# is at stake, not the package configuration.
+
+# Build a fresh venv in the staging dir and install the exact bundled wheel
+# set. Returns non-zero on any failure (the caller keeps the old venv then).
+install_bundled_wheels() {
+    rm -rf "$VENV_NEW"
+    /usr/bin/python3 -m venv --system-site-packages --without-pip "$VENV_NEW" || return 1
+    # a wheel file is not a directory, so "<wheel>/pip" cannot be shell-globbed:
+    # resolve the bundled pip wheel explicitly, falling back to the system pip
+    PIPWHEEL=""
+    for w in "$WHEEL_DIR"/pip-*.whl; do
+        if [ -f "$w" ]; then
+            PIPWHEEL="$w"
+            break
+        fi
+    done
+    if [ -n "$PIPWHEEL" ]; then
+        "$VENV_NEW/bin/python3" "$PIPWHEEL/pip" install \
+            --no-index --find-links "$WHEEL_DIR" \
+            --no-cache-dir --disable-pip-version-check --ignore-installed \
+            "aioquic>=1.9.0,<2.0.0" "cryptography>=48" || return 1
+    else
+        /usr/bin/python3 -m pip --python "$VENV_NEW/bin/python3" install \
+            --no-index --find-links "$WHEEL_DIR" \
+            --no-cache-dir --disable-pip-version-check --ignore-installed \
+            "aioquic>=1.9.0,<2.0.0" "cryptography>=48" || return 1
+    fi
+    return 0
+}
+
+# Swap the freshly built staging venv into place, restoring the previous venv
+# if the swap itself fails.
+swap_in_venv() {
+    rm -rf "$VENV_OLD" || return 1
+    if [ -d "$VENV_DIR" ]; then
+        if ! mv "$VENV_DIR" "$VENV_OLD"; then
+            # cannot stage the old venv aside: drop the staging dir, otherwise
+            # a retry would nest it inside the surviving venv and report success
+            rm -rf "$VENV_NEW"
+            return 1
+        fi
+    fi
+    if mv "$VENV_NEW" "$VENV_DIR"; then
+        rm -rf "$VENV_OLD" || return 1
+        return 0
+    fi
+    if [ -d "$VENV_OLD" ]; then
+        mv "$VENV_OLD" "$VENV_DIR"
+    fi
+    return 1
+}
+
+if [ "$1" = configure ] && [ -d "$WHEEL_DIR" ]; then
+    if install_bundled_wheels; then
+        if ! swap_in_venv; then
+            echo "xpra-common: failed to swap in the rebuilt venv, keeping the previous one" >&2
+        fi
+    else
+        rm -rf "$VENV_NEW"
+        echo "xpra-common: failed to install the bundled QUIC wheels into $VENV_DIR" >&2
+        echo "xpra-common: keeping the previous venv; QUIC connections will not" >&2
+        echo "xpra-common: work until this is fixed" >&2
+    fi
+fi
+
+#DEBHELPER#

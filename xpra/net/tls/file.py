@@ -4,12 +4,12 @@
 # later version. See the file COPYING for details.
 
 import os
-import sys
 import ssl
 from hashlib import sha256
 from typing import Any
 
 from xpra.exit_codes import ExitCode
+from xpra.common import get_system_prefix
 from xpra.net.tls.common import KEY_FILENAME, CERT_FILENAME, SSL_ATTRIBUTES, get_ssl_logger
 from xpra.os_util import is_admin, OSX, WIN32
 from xpra.config import InitExit
@@ -221,7 +221,8 @@ def get_gen_ssl_cert_dir() -> str:
             from xpra.platform.win32.paths import get_program_data_dir
             xpra_dir = os.path.join(get_program_data_dir(), "Xpra")
         else:
-            prefix = "" if sys.prefix == "/usr" else sys.prefix
+            system_prefix = get_system_prefix()
+            prefix = "" if system_prefix == "/usr" else system_prefix
             xpra_dir = f"{prefix}/etc/xpra"
         ssldir = f"{xpra_dir}/ssl"
         if not os.path.exists(xpra_dir):

@@ -68,8 +68,31 @@ GIT_SHA=$(git -C "$REPO_DIR" rev-parse --short HEAD)
 GIT_BRANCH=$(git -C "$REPO_DIR" branch --show-current)
 GIT_LOCAL_MODS=$(git -C "$REPO_DIR" diff --shortstat 2>/dev/null | wc -l)
 DIST=$(lsb_release -cs)
-# Sorts above xpra-org's "6.4.5-r0-1" naming so apt prefers our build.
-VERSION="6.4.5-achen-${GIT_SHA}~${DIST}"
+# Sorts above the 6.4.5-achen builds it upgrades from; note this does NOT
+# sort above a future xpra-org repo package like "8.0-r0-1" ('a' < 'r').
+VERSION="8.0-achen-${GIT_SHA}~${DIST}"
+
+# Rollback-preservation guard: the rm below wipes OUT_DIR, and the rollback
+# artifact set (build-deb-rollback/) must never be destroyed by a rebuild.
+# Fail closed: once a rollback set exists, any rebuild with debs still in
+# OUT_DIR refuses to run - those debs are the currently deployed build (the
+# only on-disk copy besides the preserved rollback set) and a future
+# rollback may need them. Clearing OUT_DIR explicitly (the normal
+# post-install state after --deploy) acknowledges and proceeds.
+ROLLBACK_DIR="$REPO_DIR/build-deb-rollback"
+if [ -d "$ROLLBACK_DIR" ] && compgen -G "$OUT_DIR/*.deb" >/dev/null; then
+    # label the snapshot with the version of the debs being preserved (the
+    # deployed build), not the version of the build that is about to run:
+    OLD_VER="$(dpkg-deb -f "$(compgen -G "$OUT_DIR/*.deb" | head -n1)" Version 2>/dev/null)"
+    OLD_VER="${OLD_VER:-<deployed-version>}"
+    echo "ERROR: refusing to rebuild: $ROLLBACK_DIR exists and $OUT_DIR still holds debs." >&2
+    echo "       A rebuild wipes $OUT_DIR; those debs are the currently deployed build." >&2
+    echo "       Snapshot them into their own versioned subdir of $ROLLBACK_DIR" >&2
+    echo "       or remove them explicitly:" >&2
+    echo "         mkdir -p \"$ROLLBACK_DIR/$OLD_VER\" && mv \"$OUT_DIR\"/*.deb \"$ROLLBACK_DIR/$OLD_VER\"/   # or:" >&2
+    echo "         rm \"$OUT_DIR\"/*.deb" >&2
+    exit 1
+fi
 
 mkdir -p "$CACHE_DIR" "$OUT_DIR"
 rm -f "$OUT_DIR"/*.deb "$OUT_DIR"/*.buildinfo "$OUT_DIR"/*.changes 2>/dev/null || true
@@ -106,6 +129,7 @@ docker run --rm \
             --exclude=".codex-reviews/" \
             --exclude="build-deb-cache/" \
             --exclude="build-deb-out/" \
+            --exclude="build-deb-rollback/" \
             --exclude="build-nvenc-out/" \
             --exclude="__pycache__/" \
             --exclude="test-file-auth-*" \
@@ -130,6 +154,30 @@ LOCAL_MODIFICATIONS = ${GIT_LOCAL_MODS:-0}
 REVISION = 0
 EOF
 
+        # Bundle the QUIC runtime wheels into xpra-common: noble ships
+        # python3-aioquic 0.9.25, which cannot drive this QUIC code, so the
+        # deb carries aioquic 1.9.x + cryptography (>= 48) + their transitive
+        # deps as wheels (kept in the persistent cache; --no-index at install
+        # time, see xpra-common.postinst). The bundled pip wheel is what
+        # installs them into /usr/lib/xpra-venv: the system pip on noble is
+        # too old for current wheel metadata. pip resolves the full closure,
+        # so this stays in sync with the aioquic dependency list automatically.
+        # venv-wheels/ lives inside the cache copy of the source (not in git)
+        # and dh_install only ships it via the xpra-common.install file
+        # generated below - a plain upstream debuild without this script
+        # simply builds without the venv (postinst skips then too).
+        WHEEL_SRC=venv-wheels
+        mkdir -p "$WHEEL_SRC"
+        HOME=/tmp PIP_CACHE_DIR=/cache/pip-cache pip3 wheel \
+            --wheel-dir "$WHEEL_SRC" \
+            "aioquic>=1.9.0,<2.0.0" "cryptography>=48" "pip>=24.1"
+        # dh_install copies the source DIRECTORY itself into the destination,
+        # so the wheels land at /usr/share/xpra/venv-wheels/ (the path
+        # xpra-common.postinst expects):
+        cat > debian/xpra-common.install <<EOF
+$WHEEL_SRC usr/share/xpra
+EOF
+
         # Drop --with-qt6_client (Andrew does not use the Qt6 client).
         # Disable nvfbc/nvdec/nvjpeg — only nvenc is wanted, and
         # nvfbc/nvjpeg need libnvidia-fbc1 which we do not stub.
@@ -151,7 +199,7 @@ EOF
         # Prepend a changelog entry so the resulting .deb gets our version
         # string. Writing the entry directly (vs dch) avoids needing tty/env.
         TS=$(date -R)
-        NEW_ENTRY="xpra (${VERSION}) UNRELEASED; urgency=low\n\n  * Build from v6.4.3-achen ${GIT_SHA}\n\n -- ${DEBFULLNAME} <${DEBEMAIL}>  ${TS}\n\n"
+        NEW_ENTRY="xpra (${VERSION}) UNRELEASED; urgency=low\n\n  * Build from ${GIT_BRANCH} ${GIT_SHA}\n\n -- ${DEBFULLNAME} <${DEBEMAIL}>  ${TS}\n\n"
         printf "$NEW_ENTRY" > /tmp/changelog.new
         cat debian/changelog >> /tmp/changelog.new
         mv /tmp/changelog.new debian/changelog

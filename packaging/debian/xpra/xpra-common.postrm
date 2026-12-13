@@ -1,0 +1,18 @@
+#!/bin/sh
+# postrm script for xpra-common
+
+set -e
+
+VENV_DIR=/usr/lib/xpra-venv
+VENV_NEW=/usr/lib/xpra-venv.new
+VENV_OLD=/usr/lib/xpra-venv.old
+
+# The bundled-wheels venv (and its postinst staging leftovers) is created by
+# this package's postinst, so remove them on purge. Removals and downgrades
+# keep them in place: a downgraded package without the entrypoint venv hook
+# simply ignores the leftover directories.
+if [ "$1" = purge ]; then
+    rm -rf "$VENV_DIR" "$VENV_NEW" "$VENV_OLD"
+fi
+
+#DEBHELPER#

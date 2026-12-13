@@ -21,6 +21,7 @@ from threading import RLock
 from typing import Any
 from collections.abc import Callable, Generator, Sequence
 
+from xpra.common import get_system_prefix
 from xpra.util.env import envbool, envint, OSEnvContext, first_time, IgnoreWarningsContext, get_saved_env, get_xdg_home
 from xpra.util.io import load_binary_file
 from xpra.codecs import icon_util
@@ -45,7 +46,7 @@ EXPORT_TERMINAL_APPLICATIONS: bool = envbool("XPRA_XDG_EXPORT_TERMINAL_APPLICATI
 EXPORT_SELF: bool = envbool("XPRA_XDG_EXPORT_SELF", False)
 LOAD_APPLICATIONS: list[str] = os.environ.get(
     "XPRA_MENU_LOAD_APPLICATIONS",
-    f"{sys.prefix}/share/applications"
+    f"{get_system_prefix()}/share/applications"
 ).split(":")
 
 log("menu helper settings:")
@@ -152,7 +153,7 @@ if LOAD_FROM_THEME:
             addtheme(get_saved_env().get("XDG_MENU_PREFIX", ""))
             addtheme(get_saved_env().get("XDG_SESSION_DESKTOP", ""))
             if len(themes) < MAX_THEMES:
-                for x in glob.glob(f"{sys.prefix}/share/icons/*/index.theme"):
+                for x in glob.glob(f"{get_system_prefix()}/share/icons/*/index.theme"):
                     parts = x.split(os.path.sep)
                     addtheme(parts[-2])
                     if len(themes) > MAX_THEMES:
@@ -335,8 +336,9 @@ def find_pixmap_icon(*names: str, extensions=EXTENSIONS) -> str:
     if not LOAD_FROM_PIXMAPS:
         return ""
     pixmaps_dirs = [d + '/icons' for d in os.environ.get("XDG_DATA_DIRS", "").split(":") if d]
-    pixmaps_dir = f"{sys.prefix}/share/pixmaps"
-    icons_dir = f"{sys.prefix}/share/icons"
+    system_prefix = get_system_prefix()
+    pixmaps_dir = f"{system_prefix}/share/pixmaps"
+    icons_dir = f"{system_prefix}/share/icons"
     pixmaps_dirs += [pixmaps_dir, os.path.join(pixmaps_dir, "comps"), icons_dir]
     for d in pixmaps_dirs:
         if not os.path.exists(d) or not os.path.isdir(d):
@@ -713,7 +715,7 @@ def do_load_xdg_menu_data():
     # see ticket #2340,
     # invalid values for XDG_CONFIG_DIRS can cause problems,
     # so try unsetting it if we can't load the menus with it:
-    default_xdg = f"{sys.prefix}/etc/xdg".replace("/usr/etc", "/etc")
+    default_xdg = f"{get_system_prefix()}/etc/xdg".replace("/usr/etc", "/etc")
     xdg_home = os.environ.get("XDG_CONFIG_HOME", "")
     for cd in (False, True):
         with OSEnvContext():
@@ -814,7 +816,7 @@ def load_desktop_sessions() -> dict[str, Any]:
     xsessions: dict[str, Any] = {}
     if not check_xdg():
         return xsessions
-    xsessions_dir = f"{sys.prefix}/share/xsessions"
+    xsessions_dir = f"{get_system_prefix()}/share/xsessions"
     if not os.path.exists(xsessions_dir) or not os.path.isdir(xsessions_dir):
         return xsessions
     with IconLoadingContext():

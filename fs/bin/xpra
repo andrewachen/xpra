@@ -1,6 +1,29 @@
 #!/usr/bin/env python3
 
+import os
 import sys
+
+# The achen deb build bundles aioquic 1.9.x and cryptography (>= 48) wheels,
+# installed by xpra-common.postinst into /usr/lib/xpra-venv: the distro's own
+# packages are too old to drive the QUIC transport. The venv is created with
+# --system-site-packages, so everything else keeps loading from the system.
+# Re-exec under the venv interpreter when it exists and is executable and we
+# are not already running under it. The one-shot _XPRA_VENV_REEXEC flag stops
+# the loop if the venv is broken in a way that keeps sys.prefix pointing
+# elsewhere (PYTHONHOME set, unreadable pyvenv.cfg, symlinked venv dir), and
+# it is popped again on entry so spawned subprocesses re-exec correctly on
+# their own. XPRA_VENV_DIR relocates the venv (used by the deb verification
+# rig; defaults to the installed location).
+VENV_DIR = os.environ.get("XPRA_VENV_DIR") or "/usr/lib/xpra-venv"
+VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python3")
+VENV_CFG = os.path.join(VENV_DIR, "pyvenv.cfg")
+reexeced = os.environ.pop("_XPRA_VENV_REEXEC", "") == "1"
+if (VENV_DIR != sys.prefix and not reexeced
+        and os.path.isfile(VENV_PYTHON)
+        and os.access(VENV_CFG, os.R_OK)
+        and os.access(VENV_PYTHON, os.X_OK)):
+    os.environ["_XPRA_VENV_REEXEC"] = "1"
+    os.execv(VENV_PYTHON, [VENV_PYTHON, sys.argv[0]] + sys.argv[1:])
 
 try:
     import xpra

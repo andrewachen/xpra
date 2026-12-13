@@ -234,3 +234,9 @@ tests/unittests/test-file*
 
 # macos build logs:
 /packaging/MacOS/logs/
+
+# docker deb build workspace (see tests/docker/build-deb.sh):
+/build-deb-cache/
+/build-deb-out/
+# preserved rollback deb set - must never be committed or deleted by builds:
+/build-deb-rollback/

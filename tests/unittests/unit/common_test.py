@@ -8,7 +8,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from xpra.common import is_x11_property_denied, get_x11_properties_denylist, MAX_X11_PROPERTY_NAME
+from xpra.common import is_x11_property_denied, get_x11_properties_denylist, MAX_X11_PROPERTY_NAME, get_system_prefix
 
 
 class X11PropertiesTest(unittest.TestCase):
@@ -43,6 +43,24 @@ class X11PropertiesTest(unittest.TestCase):
         get_x11_properties_denylist.cache_clear()
         with patch.dict(os.environ, {"XPRA_X11_PROPERTIES_DENYLIST": "[invalid"}):
             self.assertTrue(is_x11_property_denied("_NET_WM_PID"))
+
+
+class TestSystemPrefix(unittest.TestCase):
+    # the bundled deb venv (/usr/lib/xpra-venv) is a --system-site-packages
+    # overlay the entrypoints re-exec under: system configuration and data
+    # locations must not move with it (see xpra/common.py)
+
+    def test_distro_prefix(self):
+        with patch("sys.prefix", "/usr"):
+            assert get_system_prefix() == "/usr"
+
+    def test_bundled_venv_prefix_maps_to_distro(self):
+        with patch("sys.prefix", "/usr/lib/xpra-venv"):
+            assert get_system_prefix() == "/usr"
+
+    def test_other_prefix_kept(self):
+        with patch("sys.prefix", "/usr/local"):
+            assert get_system_prefix() == "/usr/local"
 
 
 def main():

@@ -5,6 +5,7 @@
 
 import os
 import re
+import sys
 from functools import cache
 from typing import Protocol, Any, Final, TypeAlias
 from collections.abc import Buffer, Callable, Sized, Iterable, Sequence, MutableSequence
@@ -30,6 +31,21 @@ CONTENT_TYPES: Final[tuple[str, ...]] = (
 def get_invalid_content_types(content_types: Iterable[str]) -> tuple[str, ...]:
     """Return content-type hints which are not part of Xpra's vocabulary."""
     return tuple(x for x in content_types if x not in CONTENT_TYPES)
+
+
+# Prefixes whose system configuration and data live under the distro root:
+# the distro install prefix, and the achen deb's bundled-runtime venv, which
+# is a --system-site-packages overlay the xpra entrypoints re-exec under
+# (xpra-common.postinst) - system config (ssh, xkb, xdg) and data locations
+# must not move with it. Note the XPRA_VENV_DIR entrypoint knob is
+# deliberately NOT honored here: a relocated verification venv must keep
+# system-config lookups under its own root, not the distro's.
+SYSTEM_PREFIXES = ("/usr", "/usr/lib/xpra-venv")
+
+
+def get_system_prefix() -> str:
+    """The filesystem prefix holding this install's system configuration and data (ie: /usr)."""
+    return "/usr" if sys.prefix in SYSTEM_PREFIXES else sys.prefix
 
 
 def valid_content_types(content_types: Iterable[str]) -> tuple[str, ...]:
@@ -114,7 +130,6 @@ def noerr(fn: Callable, *args):
 
 def stop_asyncio_loop() -> None:
     """Stop the optional threaded asyncio loop if it has already been loaded."""
-    import sys
     if module := sys.modules.get("xpra.net.aio.thread"):
         module.stop_threaded_loop()
 

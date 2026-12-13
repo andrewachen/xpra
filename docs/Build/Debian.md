@@ -185,3 +185,90 @@ debuild -us -uc -b
 ```
 This builds fresh packages from git master.
 You can also use other branches, tags or download a [source snapshot](https://xpra.org/src/) instead.
+
+### achen builds (docker)
+
+The production debs on this rig are built with `tests/docker/build-deb.sh`
+(Docker images defined by `tests/docker/Dockerfile.nvenc` + `Dockerfile.deb`,
+persistent build cache in `build-deb-cache/`, output in `build-deb-out/`):
+
+```shell
+./tests/docker/build-deb.sh           # builds the deb set in build-deb-out/
+./tests/docker/build-deb.sh --deploy  # plus sudo dpkg -i build-deb-out/xpra*_<version>_amd64.deb
+```
+
+Install the full set with the glob `build-deb-out/xpra*_<version>_amd64.deb`
+(no underscore after `xpra`: `xpra_*` matches only the meta-package, whose
+`Depends` pin the sub-packages at the same version).
+
+Version strings are `8.0-achen-<git-sha>~<dist>`; the deb image needs a
+rebuild (`docker rmi xpra-deb-build xpra-nvenc-build`) after editing either
+Dockerfile.
+
+**Bundled QUIC runtime venv:** noble ships `python3-aioquic 0.9.25`, which is
+too old for the 8.x QUIC transport, so the build bundles wheels
+(`aioquic>=1.9.0,<2.0.0`, `cryptography>=48`, `pip` and their transitive
+dependencies, resolved by `pip wheel` in the build container) into
+`xpra-common` under `/usr/share/xpra/venv-wheels/`. On every configure,
+`xpra-common.postinst` rebuilds `/usr/lib/xpra-venv` from scratch in a
+staging directory (`/usr/bin/python3 -m venv --system-site-packages
+--without-pip`, so no `python3-venv` dependency), installs the exact bundled
+wheel set offline with the bundled pip wheel (`--no-index --find-links
+--ignore-installed` - a plain range install would be satisfied by the venv's
+or the distro's older copies), then swaps it into place by renaming the
+previous venv aside and renaming the staging venv in (rename-based, but
+there is a microsecond window between the two renames). Failure is
+fail-open: the previous venv is kept and a warning is printed. The `xpra`
+and `xpra_launcher` entrypoints exec that venv's interpreter when it
+exists, so the QUIC code always runs against the bundled versions while
+every other module (gi, cairo, ...) keeps loading from the system; code
+that maps `sys.prefix` to system-config and system-data locations
+(`xpra.common.get_system_prefix`) treats the venv prefix as the distro
+prefix, so generated SSL certs and ssh config stay under `/etc` while xkb
+rules and xdg data stay under `/usr`. A venv swap only affects processes
+started after it: running sessions keep their already-loaded modules until
+they are restarted, which is why package configuration (which replaces the
+venv in place) must not happen while xpra processes are running - stop
+them before configure and start them after validation, as the deploy
+procedure does. The deb's `python3-cryptography` Recommends stays
+unversioned and is a fallback only. If a swap is ever interrupted between
+the two renames, restore the previous venv from `/usr/lib/xpra-venv.old`
+(or remove the partial `/usr/lib/xpra-venv.new`) before starting xpra.
+
+**Rollback artifacts:** `build-deb-rollback/` (next to the repo checkout)
+holds preserved deb sets; each deployed set lives in its own versioned
+snapshot subdir (e.g. `build-deb-rollback/6.4.5-achen-9ecf72cc53~noble/`)
+with its own `SHA256SUMS`, and the snapshot's `SHA256SUMS` is validated
+before `build-deb-out/` is cleared. Once `build-deb-rollback/` exists, the
+build script fails closed: if `build-deb-out/` still contains any debs (a
+rebuild wipes `build-deb-out/`, and those are the currently deployed
+build), the rebuild refuses to run until they are snapshotted into their
+versioned subdir or deleted explicitly. Note `--deploy` leaves the debs in
+`build-deb-out/`, so clearing it is a manual step after installing.
+
+**Verification** (pre-install gate, before the deb touches the live
+system): production installs use build → verify the built set → manual
+`dpkg -i`; `--deploy` (build + install in one step) bypasses the gate and
+is not for production. The verification itself must run in a disposable
+container or chroot - a bare `dpkg-deb -x` tree on the host does not
+redirect the absolute `/usr/...` paths in the postinst and entrypoints
+(the rig procedure that works without root combines the extracted tree
+with a path-rooted copy of the postinst and `XPRA_VENV_DIR`). Drive every
+check through that installed `/usr/bin/xpra` entrypoint, so the venv
+re-exec path is exercised. At minimum: the deb's venv must be the aioquic
+provider for the QUIC stack:
+
+```shell
+/usr/lib/xpra-venv/bin/python3 -c "import aioquic, cryptography; \
+    print(aioquic.__version__, cryptography.__version__)"
+# expect: 1.9.x  >= 48 - not the distro's 0.9.25 / 42.x
+```
+
+and a QUIC session driven through the installed `/usr/bin/xpra` entrypoint
+must get a `VERIFY OK` TLS handshake, answer `xpra info` (with the expected
+`build.commit`), survive `xpra control <display> reload-ssl`, and forward
+audio. Under the same installed entrypoint, also verify that xkb rules,
+xdg data and ssh config paths resolve OUTSIDE the venv
+(`xpra.common.get_system_prefix` sites), and include an
+upgrade-with-existing-runtime case - a clean install alone never exercises
+the venv replacement and fallback behavior.

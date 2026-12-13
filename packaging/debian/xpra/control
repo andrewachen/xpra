@@ -161,6 +161,13 @@ Recommends: ${qrcode:Depends}
 # quic transport:
 # not available in Ubuntu before 24.04, nor in Debian Bookworm - there the
 # `xpra-server` service fails to start because it binds a quic socket:
+# The achen deb builds bundle aioquic 1.9.x + cryptography (>= 48) wheels and
+# install them into /usr/lib/xpra-venv at configure time (xpra-common.postinst);
+# the xpra entrypoints exec that venv's interpreter when present. That venv is
+# the actual QUIC runtime provider: the unversioned python3-cryptography
+# Recommends above and this commented noble aioquic line are fallbacks only -
+# noble's python3-aioquic (0.9.25) is too old to run the QUIC code, and
+# versioning the pin would make dpkg -i fail outright.
 #noble:              ,python3-aioquic (>= 1.9.0)
 #questing:              ,python3-aioquic (>= 1.9.0)
 #resolute:              ,python3-aioquic (>= 1.9.0)

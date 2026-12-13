@@ -17,6 +17,7 @@ from xpra.net.ssh.paramiko.util import (
 from xpra.scripts.main import InitException, InitExit
 from xpra.scripts.args import shellquote
 from xpra.net.connect import host_target_string
+from xpra.common import get_system_prefix, noerr, noop
 from xpra.platform.paths import get_ssh_known_hosts_files
 from xpra.platform.info import get_username
 from xpra.util.parsing import TRUE_OPTIONS, str_to_bool
@@ -25,7 +26,6 @@ from xpra.net.ssh.util import get_default_keyfiles
 from xpra.net.bytestreams import SOCKET_TIMEOUT
 from xpra.exit_codes import ExitCode
 from xpra.util.io import stderr_print, umask_context
-from xpra.common import noerr, noop
 from xpra.os_util import WIN32
 from xpra.util.str_fn import csv
 from xpra.util.env import envint, envbool, envfloat, first_time
@@ -180,7 +180,8 @@ def safe_lookup(config_obj, hostname: str) -> dict:
 
 def load_ssh_config() -> SSHConfig:
     ssh_config = SSHConfig()
-    etc = "etc" if sys.prefix == "/usr" else sys.prefix + "/etc"
+    prefix = get_system_prefix()
+    etc = "etc" if prefix == "/usr" else prefix + "/etc"
     for config_file in (
             f"{etc}/ssh/ssh_config",
             os.path.expanduser("~/.ssh/config"),

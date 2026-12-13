@@ -14,6 +14,7 @@ from collections.abc import Sequence
 
 from xpra.exit_codes import ExitCode
 from xpra.log import Logger
+from xpra.common import get_system_prefix
 from xpra.net.aio.thread import get_threaded_loop
 from xpra.net.bytestreams import SOCKET_TIMEOUT
 from xpra.net.connect import host_target_string
@@ -61,7 +62,8 @@ AUTH_MODES: Sequence[str] = os.environ.get(
 
 def get_ssh_config_files() -> list[str]:
     """Return existing system and per-user OpenSSH client config files."""
-    etc = "/etc" if sys.prefix == "/usr" else os.path.join(sys.prefix, "etc")
+    prefix = get_system_prefix()
+    etc = "/etc" if prefix == "/usr" else os.path.join(prefix, "etc")
     candidates = (
         os.path.join(etc, "ssh", "ssh_config"),
         os.path.expanduser("~/.ssh/config"),

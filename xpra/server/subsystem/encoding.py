@@ -296,7 +296,7 @@ class EncodingServer(StubSubsystem):
             log.warn("ignored invalid default encoding option: %s", self.encoding)
             self.default_encoding = self.encoding
 
-    @packet_handler(ENCODING_CONFIG)
+    @packet_handler(ENCODING_CONFIG, main_thread=True)
     def _process_config(self, proto, packet) -> None:
         ss = self.get_server_source(proto, EncodingsConnection)
         if not ss:

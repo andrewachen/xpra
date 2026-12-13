@@ -164,6 +164,16 @@ class EncodingConfigMarshallingTest(unittest.TestCase):
         spec = getattr(EncodingServer._process_config, PACKET_HANDLER_ATTR)
         self.assertTrue(spec.main_thread)
 
+    def test_encoding_set_runs_on_main_thread(self):
+        from xpra.server.subsystem.encoding import EncodingServer
+        spec = getattr(EncodingServer._process_set, PACKET_HANDLER_ATTR)
+        self.assertTrue(spec.main_thread)
+
+    def test_encoding_options_runs_on_main_thread(self):
+        from xpra.server.subsystem.encoding import EncodingServer
+        spec = getattr(EncodingServer._process_options, PACKET_HANDLER_ATTR)
+        self.assertTrue(spec.main_thread)
+
 
 # `_process_*` methods which are not xpra packet handlers:
 NOT_HANDLERS = (

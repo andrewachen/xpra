@@ -78,7 +78,16 @@ jobs:
       - name: Update MSYS2 runtime (may restart shell)
         if: steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        run: pacman --noconfirm -Syuu
+        # The self-restart terminates the MSYS2 bash the msys2 shell wrapper is
+        # tracking, so the step process exits 1 and GitHub flags an error
+        # annotation. Run the upgrade under plain cmd instead: cmd has no MSYS2
+        # runtime loaded, survives the kill, and maps the forced exit to success.
+        # The "Complete MSYS2 system upgrade" step below is the real gate.
+        shell: cmd
+        run: |
+          set MSYSTEM=${{ matrix.msystem }}
+          set MSYS2_PATH_TYPE=minimal
+          "%RUNNER_TEMP%\msys64\usr\bin\bash.exe" -leo pipefail -c "pacman --noconfirm -Syuu" || exit /b 0
 
       - name: Complete MSYS2 system upgrade
         if: steps.cache.outputs.cache-hit != 'true'

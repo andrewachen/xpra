@@ -58,8 +58,8 @@ cdef extern from "mf_decode.h":
 
     MFDecodeStatus mf_decode_startup()
     void           mf_decode_shutdown()
-    MFDecodeStatus mf_decoder_create(MFDecoder **out, int codec, int width, int height)
-    void           mf_decoder_destroy(MFDecoder *dec)
+    MFDecodeStatus mf_decoder_create(MFDecoder **out, int codec, int width, int height) nogil
+    void           mf_decoder_destroy(MFDecoder *dec) nogil
     MFDecodeStatus mf_decoder_decode(MFDecoder *dec,
                                       const uint8_t *data, int data_len,
                                       MFDecodedFrame *frame, int wait_ms) nogil
@@ -92,8 +92,11 @@ def init_module(options: dict = None) -> None:
     # only reliable hardware signal:
     HARDWARE_DECODERS.clear()
     cdef MFDecoder *dec = NULL
+    cdef int codec
     for encoding, codec_id in CODECS.items():
-        status = mf_decoder_create(&dec, codec_id, 64, 64)
+        codec = codec_id
+        with nogil:
+            status = mf_decoder_create(&dec, codec, 64, 64)
         if status != MF_DEC_OK:
             log("mf: %s probe failed: %s", encoding,
                 mf_decode_status_str(status).decode("latin-1"))
@@ -101,7 +104,8 @@ def init_module(options: dict = None) -> None:
         # is_hw means "accepted a D3D manager", not "supports this profile":
         if mf_decoder_is_hardware(dec):
             HARDWARE_DECODERS.append(encoding)
-        mf_decoder_destroy(dec)
+        with nogil:
+            mf_decoder_destroy(dec)
         dec = NULL
     log("mf: hardware decoders: %s", HARDWARE_DECODERS)
 

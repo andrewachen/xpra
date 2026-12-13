@@ -86,6 +86,24 @@ def init_module(options: dict = None) -> None:
         raise ImportError("MediaFoundation startup failed: %s" %
                           mf_decode_status_str(status).decode("latin-1"))
     log("mf: MediaFoundation startup ok")
+    # probe every codec with a real 64x64 decoder, before get_specs() is
+    # ever called: inbox Windows MFTs do not register
+    # MFT_ENUM_FLAG_HARDWARE, so accepting a D3D11 device manager is the
+    # only reliable hardware signal:
+    HARDWARE_DECODERS.clear()
+    cdef MFDecoder *dec = NULL
+    for encoding, codec_id in CODECS.items():
+        status = mf_decoder_create(&dec, codec_id, 64, 64)
+        if status != MF_DEC_OK:
+            log("mf: %s probe failed: %s", encoding,
+                mf_decode_status_str(status).decode("latin-1"))
+            continue
+        # is_hw means "accepted a D3D manager", not "supports this profile":
+        if mf_decoder_is_hardware(dec):
+            HARDWARE_DECODERS.append(encoding)
+        mf_decoder_destroy(dec)
+        dec = NULL
+    log("mf: hardware decoders: %s", HARDWARE_DECODERS)
 
 
 def cleanup_module() -> None:
@@ -178,8 +196,6 @@ cdef class Decoder:
                 encoding, width, height, mf_decode_status_str(status).decode("latin-1")))
         hardware = bool(mf_decoder_is_hardware(self.context))
         log("mf %s decoder created: hardware=%s", encoding, hardware)
-        if hardware:
-            HARDWARE_DECODERS.append(encoding)
 
     def get_encoding(self) -> str:
         return self.encoding

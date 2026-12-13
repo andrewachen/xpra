@@ -68,9 +68,16 @@ GIT_SHA=$(git -C "$REPO_DIR" rev-parse --short HEAD)
 GIT_BRANCH=$(git -C "$REPO_DIR" branch --show-current)
 GIT_LOCAL_MODS=$(git -C "$REPO_DIR" diff --shortstat 2>/dev/null | wc -l)
 DIST=$(lsb_release -cs)
-# Sorts above the 6.4.5-achen builds it upgrades from; note this does NOT
-# sort above a future xpra-org repo package like "8.0-r0-1" ('a' < 'r').
-VERSION="8.0-achen-${GIT_SHA}~${DIST}"
+# Sorts above every prior achen build: the epoch=1 dominates all epoch-less
+# versions (a bare sha revision does not sort monotonically; dpkg orders
+# letters above digits, so "1ecc..." sorts BELOW "b672..."), and within the
+# epoch the build timestamp (second granularity, so same-minute rebuilds
+# still order) keeps versions monotonic. The sha keeps traceability.
+# The epoch is permanent: it also outranks future epoch-less xpra-org
+# releases such as "9.0-1", so going back to repo packages later means an
+# explicit downgrade.
+BUILD_STAMP=$(date -u +%Y%m%d.%H%M%S)
+VERSION="1:8.0-achen-${BUILD_STAMP}+${GIT_SHA}~${DIST}"
 
 # Rollback-preservation guard: the rm below wipes OUT_DIR, and the rollback
 # artifact set (build-deb-rollback/) must never be destroyed by a rebuild.
@@ -84,6 +91,9 @@ if [ -d "$ROLLBACK_DIR" ] && compgen -G "$OUT_DIR/*.deb" >/dev/null; then
     # label the snapshot with the version of the debs being preserved (the
     # deployed build), not the version of the build that is about to run:
     OLD_VER="$(dpkg-deb -f "$(compgen -G "$OUT_DIR/*.deb" | head -n1)" Version 2>/dev/null)"
+    # drop the epoch for the DIRECTORY name: dpkg-deb strips it from .deb
+    # filenames, and a colon trips rsync/scp on relative paths:
+    OLD_VER="${OLD_VER#*:}"
     OLD_VER="${OLD_VER:-<deployed-version>}"
     echo "ERROR: refusing to rebuild: $ROLLBACK_DIR exists and $OUT_DIR still holds debs." >&2
     echo "       A rebuild wipes $OUT_DIR; those debs are the currently deployed build." >&2

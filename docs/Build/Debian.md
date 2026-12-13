@@ -201,8 +201,13 @@ Install the full set with the glob `build-deb-out/xpra*_<version>_amd64.deb`
 (no underscore after `xpra`: `xpra_*` matches only the meta-package, whose
 `Depends` pin the sub-packages at the same version).
 
-Version strings are `8.0-achen-<git-sha>~<dist>`; the deb image needs a
-rebuild (`docker rmi xpra-deb-build xpra-nvenc-build`) after editing either
+Version strings are `1:8.0-achen-<utc-stamp>+<git-sha>~<dist>`; the epoch
+makes achen builds sort above every epoch-less package (including xpra.org
+repo packages), and the UTC stamp keeps successive builds ordered. When
+copying a version out of `dpkg-query` or `dpkg-deb -f`, remember the `.deb`
+filenames omit the `1:` epoch, so paste glob patterns without it
+(`xpra*_<version>_amd64.deb`). The deb image needs a rebuild
+(`docker rmi xpra-deb-build xpra-nvenc-build`) after editing either
 Dockerfile.
 
 **Bundled QUIC runtime venv:** noble ships `python3-aioquic 0.9.25`, which is

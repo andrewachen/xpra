@@ -233,10 +233,15 @@ class ProtocolTest(unittest.TestCase):
             try:
                 saved_verify_error_fn = check.verify_error
                 check.verify_error = noop
+                # top-level floats are rejected by Packet construction itself:
                 nok("no-floats test", 1.1)
+                # nested finite floats are allowed (walker policy since
+                # server-info and audio stats carry them):
+                ok("nested-floats", [1,2,3], {1 : 2.2})
+                nok("non-finite-floats", [1,2,3], {1 : float("nan")})
+                nok("non-finite-floats", [1,2,3], {1 : float("inf")})
                 nok("no-None-values", [None], {1:2})
                 nok("no-generic-objects", [1,2,3], {object() : 2})
-                nok("no-nested-floats", [1,2,3], {1 : 2.2})
             finally:
                 check.verify_error = saved_verify_error_fn
 
